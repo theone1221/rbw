@@ -1,0 +1,12 @@
+/target
+/target-ra
+/pkg
+# broker/cli runtime state
+*.db
+*.db-wal
+*.db-shm
+audit*.jsonl
+config.json
+dev/config.json
+dev/tmp/
+dev/logs/
