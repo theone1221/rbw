@@ -196,6 +196,10 @@ where
 }
 
 /// 当前进程 uid；非 Unix 返回 `None`。
+///
+/// `cfg` 分派已经保证了平台语义，`Option` 是给调用方的统一契约，
+/// 单平台分支看起来"恒有值"属于预期，显式豁免 clippy 的化简建议。
+#[allow(clippy::unnecessary_wraps)]
 pub fn current_uid() -> Option<u32> {
     #[cfg(unix)]
     {

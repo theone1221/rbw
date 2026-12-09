@@ -14,3 +14,7 @@ config.json
 # 只忽略本地 CI 配置，仓库工作流必须入库
 .github/*
 !.github/workflows/
+!/.github/workflows/*.yml
+
+# 发布构建冒烟产生的临时文件
+health.json

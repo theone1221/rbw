@@ -6,6 +6,8 @@ use anyhow::{bail, Result};
 pub use crate::commands::DEMO_VALUE;
 
 /// 测试与本地开发用后端：不依赖任何外部进程。
+///
+/// 发布构建同样编入，供 `serve` smoke 与示例配置使用；它不读取任何真实密钥。
 #[derive(Clone)]
 pub struct FakeBackend {
     unlocked: bool,

@@ -1,8 +1,6 @@
 #![allow(dead_code)]
-#[cfg(any(test, debug_assertions))]
-pub mod fake;
-
 pub mod cli;
+pub mod fake;
 
 use crate::domain::{SecretRef, SecretValue};
 use anyhow::Result;
