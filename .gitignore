@@ -1,3 +1,4 @@
+# cargo build artefacts
 /target
 /target-ra
 /pkg
@@ -10,3 +11,21 @@ config.json
 dev/config.json
 dev/tmp/
 dev/logs/
+
+# --- legacy rbw tree, kept on disk for reference only -------------
+# The dev line does not track any of the upstream rbw sources, its
+# packaging, or its CI. They stay untracked so that `git status` on
+# this branch only shows work that belongs to the new implementation.
+/Cargo.toml
+/Cargo.lock
+/.rustfmt.toml
+/.github/
+/CHANGELOG.md
+/LICENSE
+/Makefile
+/deny.toml
+/bin/
+/src/
+/tools/
+/broker/Cargo.toml
+/broker/src/
