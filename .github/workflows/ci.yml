@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-linux:
+    name: test (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-ubuntu
+      - name: test
+        run: cargo test --workspace -- --test-threads=1
+
+  test-windows:
+    name: test (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-windows
+      - name: test
+        run: cargo test --workspace -- --test-threads=1
+
+  test-macos:
+    name: test (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-macos
+      - name: test
+        run: cargo test --workspace -- --test-threads=1
+
+  socket-it:
+    name: unix socket smoke
+    runs-on: ubuntu-latest
+    needs: test-linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-ubuntu
+      - name: bind, health and 404
+        run: |
+          set -euo pipefail
+          cargo build -p rbw-broker --release
+          ./target/release/rbw-broker --version
+          ./target/release/rbw-broker --config broker/config.example.json doctor
+          ./target/release/rbw-broker --config broker/config.example.json --port 18891 serve &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:18891/health > health.json; then break; fi
+            sleep 0.2
+          done
+          cat health.json
+          grep -q '"status":"ok"' health.json
+          grep -q '"broker_version":"0.1.0"' health.json
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18891/secret/demo-readonly)
+          test "$code" = "404"
+          kill "$pid"
+          wait "$pid" 2>/dev/null || true
