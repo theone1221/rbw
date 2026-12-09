@@ -1,0 +1,22 @@
+{
+  "_comment": "示例配置（feat/broker-v0.1 实现）。新实现线将在此基础新增 backend / mode / broker_endpoint / http 字段，并把默认端口改为 8891，见 docs/架构设计.md §8.5.7。",
+  "bind": "127.0.0.1",
+  "port": 8890,
+  "token_db": "/opt/rbw-broker/rbw-broker.db",
+  "audit_log": "/opt/rbw-broker/audit.jsonl",
+  "socket_path": "",
+  "socket_mode": "0660",
+  "socket_group": "",
+  "rbw_bin": "rbw",
+  "rbw_profile": null,
+  "rbw_timeout_ms": 5000,
+  "require_rbw": true,
+  "smtp": null,
+  "secrets": {
+    "demo-readonly": {
+      "tier": "low",
+      "rbw_name": "demo-readonly",
+      "rbw_field": "password"
+    }
+  }
+}
