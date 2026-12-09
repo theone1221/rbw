@@ -1,10 +1,50 @@
-# rbw-broker (dev line)
+# rbw-broker
 
-Independent secrets broker and CLI. `rbw` is kept only as a design
-reference; there is no runtime dependency on `rbw` or `rbw-agent`.
+独立的密钥授权 broker 与 CLI：按分级（high / medium / low）决定是否审批、
+有效期与复用方式，并在审计中只记录元数据、不记录 secret 值。
 
-- Design docs and decisions live under `broker/docs/` once merged via PR.
-- This branch is the starting point for the new implementation line.
-- Windows, Linux and macOS are all first-class targets for both the
-  broker and the CLI.
-- The legacy `feat/broker-v0.1` branch stays as history only.
+- 不依赖 `rbw` / `rbw-agent`；`rbw` 仅作**设计参考**，参考版本固定在
+  `doy/rbw` 的 `v1.15.0`（见 [broker/src/baseline.rs](broker/src/baseline.rs) 与
+  [broker/docs/基线说明.md](broker/docs/基线说明.md)）。
+- Windows、Linux、macOS 均为一等目标；平台相关代码收敛在 `cfg(unix)` 的
+  transport 模块。
+- 当前版本 `0.1.0`：基础设施与纯函数已就绪，业务路由随 M3 补齐（见
+  [broker/TODO.md](broker/TODO.md)）。
+
+## 快速开始
+
+```bash
+cargo test -p rbw-broker
+cargo run -p rbw-broker -- --config broker/config.example.json doctor
+cargo run -p rbw-broker -- --config broker/config.example.json inspect
+cargo run -p rbw-broker -- --config broker/config.example.json serve --port 8891
+curl http://127.0.0.1:8891/health
+```
+
+## 配置要点
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `port` | `8891` | 与旧实现（`8890`）区分 |
+| `runtime` | `tcp` | `unix-socket` 为可选强化，仅 Unix |
+| `backend` | `fake` | `fake`（本地）/ `cli`（对拍 `rbw`） |
+| `secrets.<name>.tier` | — | 必须是 `high` / `medium` / `low` |
+| `socket_mode` | `0660` | 只接受 `0600` / `0660` |
+
+未知字段会被拒绝；示例见 [broker/config.example.json](broker/config.example.json)。
+
+## 目录
+
+```text
+broker/
+  src/            新实现（0.1.0 基线）
+  docs/           架构、方案、设备授权、基线说明
+  rbw/            业务基线源码留档（不编译、不入库）
+  config.example.json
+  TODO.md
+```
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。上游 `rbw` 同为 MIT；本项目仅参考其设计，
+不复制其代码。

@@ -1,0 +1,397 @@
+#![allow(dead_code)]
+//! `rbw-broker` CLI。
+//!
+//! 当前入口覆盖 M3 之前已定型的部分：版本/基线、配置校验、策略检查、
+//! 审计自检、`/health` 服务，以及只读探针（`probe` / `inspect` /
+//! `request` / `approve` 的规划校验）。业务命令随 M3 逐步补齐。
+
+mod audit;
+mod backend;
+mod baseline;
+mod commands;
+mod config;
+mod domain;
+mod error;
+mod server;
+mod token;
+mod transport;
+extern crate libc;
+mod version;
+
+use anyhow::{Context, Result};
+use backend::BackendHandle;
+use clap::{Parser, Subcommand};
+use domain::{Mode, SecretRef, Tier};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rbw-broker",
+    version = version::DISPLAY_VERSION,
+    long_version = version::LONG_VERSION,
+    about = "rbw-broker: secrets broker with tiered approval and audit"
+)]
+struct Cli {
+    #[arg(long, global = true, default_value = "config.json")]
+    config: PathBuf,
+
+    /// 覆盖配置里的 `bind`。
+    #[arg(long, global = true)]
+    bind: Option<String>,
+
+    /// 覆盖配置里的 `port`。
+    #[arg(long, global = true)]
+    port: Option<u16>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// 打印版本、参考的上游源码版本与实现基线。
+    Version,
+    /// 校验配置与平台能力，不启动服务。
+    Doctor,
+    /// 打印 secret 的 tier 与上限（不读取值）；不带参数则列出全部。
+    Inspect { secret: Option<String> },
+    /// 检查审计文件里是否出现形似 token 的字段。
+    CheckAudit,
+    /// 只读探针：后端解锁状态、审计可写、principal。
+    Probe,
+    /// 读取一个已解锁的密钥（仅在 runtime=tcp 下可用）。
+    Get {
+        secret: String,
+        /// 直接打印值；默认只打印掩码。
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// 规划一次 high 档申请：校验 tier 与生效 TTL，不落库。
+    Request {
+        secret: String,
+        #[arg(long, default_value_t = 300)]
+        ttl: i64,
+    },
+    /// 校验审批决定：不得放大 TTL，mode 由 tier 收口。
+    Approve {
+        secret: String,
+        #[arg(long, default_value_t = 300)]
+        ttl: i64,
+        #[arg(long)]
+        approved_ttl: Option<i64>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// 启动 HTTP 服务（当前只有 `/health`）。
+    Serve,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Version => {
+            println!("{}", version::long_version());
+            println!("reference notes: {}", baseline::REFERENCE_NOTES);
+            Ok(())
+        }
+        Command::Doctor => doctor(&cli.config).await,
+        Command::Inspect { secret } => {
+            let ctx = load_context(&cli.config)?;
+            match secret {
+                Some(secret) => println!("{}", commands::inspect(&ctx, &secret)?),
+                None => println!("{}", commands::inspect_all(&ctx)?),
+            }
+            Ok(())
+        }
+        Command::CheckAudit => check_audit(&cli.config),
+        Command::Probe => probe(&cli.config).await,
+        Command::Get { secret, reveal } => get(&cli.config, &secret, reveal).await,
+        Command::Request { secret, ttl } => {
+            let ctx = load_context(&cli.config)?;
+            println!("{}", commands::plan_request(&ctx, &secret, ttl)?);
+            Ok(())
+        }
+        Command::Approve {
+            secret,
+            ttl,
+            approved_ttl,
+            mode,
+        } => {
+            let ctx = load_context(&cli.config)?;
+            let mode = mode.as_deref().map(Mode::parse).transpose()?;
+            println!(
+                "{}",
+                commands::plan_approval(&ctx, &secret, ttl, approved_ttl, mode)?
+            );
+            Ok(())
+        }
+        Command::Serve => serve(&cli.config, cli.bind, cli.port).await,
+    }
+}
+
+fn load_config(config_path: &Path) -> Result<config::Config> {
+    config::Config::load(config_path)
+}
+
+fn load_context(config_path: &Path) -> Result<commands::CmdContext> {
+    Ok(commands::CmdContext::from_config(&load_config(
+        config_path,
+    )?))
+}
+
+fn build_backend(cfg: &config::Config) -> Result<BackendHandle> {
+    match cfg.backend.as_str() {
+        "fake" => Ok(Arc::new(backend::fake::FakeBackend::unlocked_with(
+            backend::fake::DEMO_VALUE,
+        ))),
+        "cli" => Ok(Arc::new(backend::cli::CliBackend::new(
+            cfg.backend_bin.clone(),
+            cfg.backend_timeout_ms,
+        ))),
+        other => anyhow::bail!("backend 只支持 fake / cli，得到 {other}"),
+    }
+}
+
+async fn doctor(config_path: &Path) -> Result<()> {
+    println!("rbw-broker {}", version::display_version());
+    println!("reference: {}", version::reference_line());
+    println!("baseline: {}", version::baseline_line());
+    let cfg = load_config(config_path)?;
+    transport::ensure_supported(cfg.runtime)?;
+    let backend = build_backend(&cfg)?;
+    println!("config: ok ({})", config_path.display());
+    println!("runtime: {:?}", cfg.runtime);
+    println!("backend: {}", backend.name());
+    println!("bind: {}:{}", cfg.bind, cfg.port);
+    println!("socket: {}", commands::describe_socket(&cfg)?);
+    println!("principal: {}", commands::local_principal());
+    println!("backend status: {}", backend_status(&backend).await);
+    println!("secrets: {}", cfg.secrets.len());
+    for name in cfg.secret_names() {
+        let tier = cfg
+            .secret(name)
+            .map(config::SecretSpec::tier)
+            .transpose()
+            .with_context(|| format!("{name}: tier 非法"))?;
+        let tier = tier.map_or_else(|| "-".to_owned(), |tier| tier.to_string());
+        println!("  {name}: {tier}");
+    }
+    Ok(())
+}
+
+async fn backend_status(backend: &BackendHandle) -> String {
+    match backend.unlocked().await {
+        Ok(true) => "unlocked".to_owned(),
+        Ok(false) => "locked".to_owned(),
+        Err(error) => {
+            format!("error ({})", error::Error::from(error).code().as_str())
+        }
+    }
+}
+
+fn check_audit(config_path: &Path) -> Result<()> {
+    let ctx = load_context(config_path)?;
+    let problems = commands::check_audit(&ctx);
+    if problems.is_empty() {
+        println!("audit clean: {}", ctx.audit_log.display());
+        return Ok(());
+    }
+    for problem in &problems {
+        eprintln!("leak: {problem}");
+    }
+    anyhow::bail!("审计自检失败：{} 处", problems.len())
+}
+
+async fn probe(config_path: &Path) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    let backend = build_backend(&cfg)?;
+    let audit = audit::AuditSink::new(cfg.audit_log.clone());
+    let ctx = commands::CmdContext::from_config(&cfg);
+    println!("{}", commands::probe(&ctx, backend.as_ref(), &audit).await?);
+    Ok(())
+}
+
+async fn get(config_path: &Path, secret: &str, reveal: bool) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    if cfg.runtime != config::RuntimeMode::Tcp {
+        anyhow::bail!("runtime={:?} 下的取用路由尚未实现（M3 S3–S6）", cfg.runtime);
+    }
+    let backend = build_backend(&cfg)?;
+    let spec = cfg
+        .secret(secret)
+        .with_context(|| format!("{secret} 不在 secrets 中"))?;
+    let tier: Tier = spec.tier()?;
+    let reference = SecretRef::from_spec(secret, spec);
+    let value = commands::fetch(&cfg, backend.as_ref(), secret, &reference, tier).await?;
+    if reveal {
+        println!("{}", value.expose());
+    } else {
+        println!("{secret}: {}", commands::mask(value.expose()));
+    }
+    Ok(())
+}
+
+async fn serve(config_path: &Path, bind: Option<String>, port: Option<u16>) -> Result<()> {
+    let mut cfg = load_config(config_path)?;
+    if let Some(bind) = bind {
+        cfg.bind = bind;
+    }
+    if let Some(port) = port {
+        cfg.port = port;
+    }
+    cfg.validate()?;
+    transport::ensure_supported(cfg.runtime)?;
+    let backend: BackendHandle = build_backend(&cfg)?;
+    server::serve(cfg, backend).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn version_subcommand_prints_baseline() {
+        let cli = parse(&["rbw-broker", "version"]).unwrap();
+        assert!(matches!(cli.command, Command::Version));
+        assert_eq!(cli.config, PathBuf::from("config.json"));
+        assert!(cli.port.is_none());
+    }
+
+    #[test]
+    fn global_overrides_apply_to_serve() {
+        let cli = parse(&[
+            "rbw-broker",
+            "--config",
+            "c.json",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "9999",
+            "serve",
+        ])
+        .unwrap();
+        assert_eq!(cli.bind.as_deref(), Some("0.0.0.0"));
+        assert_eq!(cli.port, Some(9999));
+        assert!(matches!(cli.command, Command::Serve));
+    }
+
+    #[test]
+    fn inspect_takes_optional_secret() {
+        let cli = parse(&["rbw-broker", "inspect", "demo"]).unwrap();
+        match cli.command {
+            Command::Inspect { secret } => {
+                assert_eq!(secret.as_deref(), Some("demo"));
+            }
+            _ => panic!("expected inspect"),
+        }
+        let cli = parse(&["rbw-broker", "inspect"]).unwrap();
+        assert!(matches!(cli.command, Command::Inspect { secret: None }));
+    }
+
+    #[test]
+    fn approve_parses_optional_overrides() {
+        let cli = parse(&[
+            "rbw-broker",
+            "approve",
+            "demo",
+            "--approved-ttl",
+            "60",
+            "--mode",
+            "single",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Approve {
+                secret,
+                approved_ttl,
+                mode,
+                ttl,
+            } => {
+                assert_eq!(secret, "demo");
+                assert_eq!(approved_ttl, Some(60));
+                assert_eq!(mode.as_deref(), Some("single"));
+                assert_eq!(ttl, 300);
+            }
+            _ => panic!("expected approve"),
+        }
+    }
+
+    #[test]
+    fn subcommand_and_arguments_are_validated() {
+        assert!(parse(&["rbw-broker"]).is_err());
+        assert!(parse(&["rbw-broker", "get"]).is_err());
+        assert!(parse(&["rbw-broker", "get", "--reveal"]).is_err());
+        assert!(parse(&["rbw-broker", "probe", "--port", "8891"]).is_ok());
+    }
+
+    #[test]
+    fn version_flag_reports_new_line_version() {
+        let error = parse(&["rbw-broker", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        let text = error.to_string();
+        assert!(text.contains("0.1.0"));
+        assert!(text.contains("v1.15.0"));
+    }
+
+    #[test]
+    fn builds_backends_from_config() {
+        let cfg = config::Config::default();
+        assert_eq!(build_backend(&cfg).unwrap().name(), "fake");
+
+        let cfg = config::Config {
+            backend: "cli".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(build_backend(&cfg).unwrap().name(), "cli");
+
+        let cfg = config::Config {
+            backend: "rbw-agent".to_owned(),
+            ..Default::default()
+        };
+        assert!(build_backend(&cfg).is_err());
+    }
+
+    #[test]
+    fn local_principal_is_parseable() {
+        let principal = commands::local_principal();
+        assert!(domain::Principal::parse(&principal).is_ok(), "{principal}");
+    }
+
+    #[test]
+    fn context_uses_every_config_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let cfg = config::Config {
+            token_db: dir.path().join("t.db"),
+            audit_log: log,
+            backend: "cli".to_owned(),
+            socket_path: String::new(),
+            ..Default::default()
+        };
+        let mut ctx = commands::CmdContext::from_config(&cfg);
+        assert_eq!(ctx.backend, "cli");
+        assert_eq!(ctx.token_db, cfg.token_db);
+        ctx.socket_path = "/run/rbw-broker/broker.sock".to_owned();
+        assert!(ctx.socket_path.starts_with("/run/"));
+    }
+
+    #[test]
+    fn backend_status_reports_locked_and_unlocked() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let unlocked: BackendHandle = Arc::new(backend::fake::FakeBackend::unlocked_with("v"));
+        assert_eq!(runtime.block_on(backend_status(&unlocked)), "unlocked");
+        let locked: BackendHandle = Arc::new(backend::fake::FakeBackend::locked());
+        assert_eq!(runtime.block_on(backend_status(&locked)), "locked");
+    }
+}

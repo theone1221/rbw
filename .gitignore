@@ -1,31 +1,12 @@
 # cargo build artefacts
 /target
-/target-ra
-/pkg
+
 # broker/cli runtime state
 *.db
 *.db-wal
 *.db-shm
 audit*.jsonl
 config.json
-dev/config.json
-dev/tmp/
-dev/logs/
 
-# --- legacy rbw tree, kept on disk for reference only -------------
-# The dev line does not track any of the upstream rbw sources, its
-# packaging, or its CI. They stay untracked so that `git status` on
-# this branch only shows work that belongs to the new implementation.
-/Cargo.toml
-/Cargo.lock
-/.rustfmt.toml
-/.github/
-/CHANGELOG.md
-/LICENSE
-/Makefile
-/deny.toml
-/bin/
-/src/
-/tools/
-/broker/Cargo.toml
-/broker/src/
+# 业务基线（feat/broker-v0.1）源码留档：只用于人工对拍，不编译、不入库。
+/broker/rbw/
