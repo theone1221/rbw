@@ -120,8 +120,6 @@ pub fn bind_with_policy(
     socket_mode: &str,
     socket_group: &str,
 ) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
     let mode = parse_socket_mode(socket_mode)?;
     if let Some(parent) = path.parent() {
         prepare_socket_dir(parent)?;
@@ -145,22 +143,38 @@ pub fn bind_with_policy(
         .with_context(|| format!("bind unix socket 失败: {}", path.display()))?;
 
     // bind 之后先落权限，再按需改属组，避免出现组可写窗口。
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    if !socket_group.is_empty() {
-        if mode & 0o070 == 0 {
-            bail!("socket_mode={socket_mode} 不开放组权限，但仍配置了 socket_group");
-        }
-        let gid = resolve_group(socket_group)?;
-        let meta = std::fs::metadata(path)?;
-        let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-            .context("socket_path 含 NUL")?;
-        let rc = unsafe { libc::chown(path_c.as_ptr(), meta.uid(), gid) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("chown socket 失败: {}", path.display()));
-        }
+    // 任何后置步骤失败都必须把自己刚创建的 socket 删掉，否则下次启动会
+    // 看到"上次失败留下的残留"，掩盖真正的错误来源。
+    if let Err(error) = finalize_socket(path, mode, socket_mode, socket_group) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
     }
     Ok(listener)
+}
+
+#[cfg(unix)]
+fn finalize_socket(path: &Path, mode: u32, socket_mode: &str, socket_group: &str) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("设置 socket 权限失败: {}", path.display()))?;
+    if socket_group.is_empty() {
+        return Ok(());
+    }
+    if mode & 0o070 == 0 {
+        bail!("socket_mode={socket_mode} 不开放组权限，但仍配置了 socket_group");
+    }
+    let gid = resolve_group(socket_group)?;
+    let meta = std::fs::metadata(path)?;
+    let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .context("socket_path 含 NUL")?;
+    let rc = unsafe { libc::chown(path_c.as_ptr(), meta.uid(), gid) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("chown socket 失败: {}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

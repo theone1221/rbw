@@ -6,7 +6,7 @@
 
 #![cfg(unix)]
 
-use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -167,9 +167,18 @@ fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
         "socket 未在超时内出现"
     );
 
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o660, "socket 权限应为 0660");
+    let socket_mode = || std::fs::metadata(&socket).map(|meta| meta.permissions().mode() & 0o777);
+    // bind 与 chmod 之间有极短窗口，轮询而不是单点读取。
+    let tightened = wait_for(
+        || socket_mode().is_ok_and(|mode| mode == 0o660),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        socket_mode().ok(),
+        Some(0o660),
+        "socket 权限应在就绪后为 0660"
+    );
+    assert!(tightened, "socket 权限未在超时内收紧到 0660");
 
     let (status, body) = uds_get(&socket, "/health").expect("UDS /health");
     assert_eq!(status, 200, "UDS /health 应 200，body={body}");

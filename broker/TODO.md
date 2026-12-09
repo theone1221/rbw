@@ -161,3 +161,14 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 - 启动只清理 socket 类型文件，普通文件/符号链接一律拒绝启动。
 - 平台相关代码只出现在 `cfg(unix)` 的 transport 模块；主体逻辑保持跨平台可测。
 - 新实现线不引入 `rbw` / `rbw-agent` 作为运行依赖；对拍属于测试手段。
+
+## 8. 验证约定
+
+- **`cfg(unix)` 代码必须在 Linux 上编译并测试**：Windows 上永远编不到这些分支，
+  本地的"全绿"对它们没有证明力。改到 `transport::unix` / `server` 的 socket 分支时，
+  必须同时在 `broker/tests/unix_socket.rs` 或 CI `socket-it` 里留断言。
+- **本地与 CI 同口径**：提交前跑 `pwsh scripts\verify.ps1`（fmt / clippy debug /
+  clippy release / check release / 全量测试），与 `.github/workflows/ci.yml` 一致。
+- **release 也要过**：`cfg(debug_assertions)` 门控的代码在 release 下消失，这类缺陷
+  只有 `clippy --release` / `check --release` 能抓到。
+- 真实文件系统上的 bind/chmod/属组语义易有竞态：断言要轮询，不要单点读取。

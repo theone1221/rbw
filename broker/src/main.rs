@@ -13,6 +13,7 @@ mod config;
 mod domain;
 mod error;
 mod server;
+extern crate libc;
 mod token;
 mod transport;
 mod version;
