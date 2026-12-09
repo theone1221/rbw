@@ -108,9 +108,9 @@ mod unix {
     use super::{shutdown_signal, AppState};
     use crate::transport::unix as uds;
     use anyhow::Result;
-    use axum::Router;
     use std::sync::Arc;
 
+    /// TCP 与 socket 共用同一个 router：`/health` 在两条传输上行为一致。
     pub async fn serve(state: Arc<AppState>, tcp: tokio::net::TcpListener) -> Result<()> {
         let path = state.config.socket_path.clone();
         let listener = uds::bind_with_policy(
@@ -122,8 +122,8 @@ mod unix {
 
         let tcp_task = axum::serve(tcp, super::router((*state).clone()))
             .with_graceful_shutdown(shutdown_signal());
-        let socket_task =
-            axum::serve(listener, Router::new()).with_graceful_shutdown(shutdown_signal());
+        let socket_task = axum::serve(listener, super::router((*state).clone()))
+            .with_graceful_shutdown(shutdown_signal());
 
         tokio::try_join!(tcp_task, socket_task)?;
         Ok(())

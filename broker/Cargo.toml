@@ -13,7 +13,6 @@ async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 env_logger.workspace = true
-libc.workspace = true
 log.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -23,6 +22,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

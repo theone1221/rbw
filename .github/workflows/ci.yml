@@ -31,8 +31,13 @@ jobs:
           shared-key: lint
       - name: fmt
         run: cargo fmt --all -- --check
-      - name: clippy
+      - name: clippy (debug)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # release 关闭 debug_assertions，能提前发现"只在 debug 可用"的代码
+      - name: clippy (release)
+        run: cargo clippy --workspace --release --all-targets -- -D warnings
+      - name: check (release)
+        run: cargo check --workspace --release --all-targets
 
   test-linux:
     name: test (ubuntu)
@@ -79,7 +84,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-ubuntu
+          shared-key: socket-it
       - name: bind, health and 404
         run: |
           set -euo pipefail
@@ -88,7 +93,7 @@ jobs:
           ./target/release/rbw-broker --config broker/config.example.json doctor
           ./target/release/rbw-broker --config broker/config.example.json --port 18891 serve &
           pid=$!
-          trap 'kill $pid 2>/dev/null || true' EXIT
+          trap 'kill $pid $upid 2>/dev/null || true' EXIT
           for _ in $(seq 1 50); do
             if curl -fsS http://127.0.0.1:18891/health > health.json; then break; fi
             sleep 0.2
@@ -100,3 +105,32 @@ jobs:
           test "$code" = "404"
           kill "$pid"
           wait "$pid" 2>/dev/null || true
+      - name: unix socket shares the router
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rbw-it
+          cat > socket.json <<'JSON'
+          {
+            "bind": "127.0.0.1",
+            "port": 18892,
+            "runtime": "unix-socket",
+            "socket_path": "/tmp/rbw-it/broker.sock",
+            "socket_mode": "0660",
+            "backend": "fake",
+            "token_db": "/tmp/rbw-it/token.db",
+            "audit_log": "/tmp/rbw-it/audit.jsonl",
+            "secrets": { "demo": { "tier": "low", "name": "vault:demo" } }
+          }
+          JSON
+          ./target/release/rbw-broker --config socket.json serve &
+          upid=$!
+          trap 'kill $upid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if [ -S /tmp/rbw-it/broker.sock ]; then break; fi
+            sleep 0.2
+          done
+          test "$(stat -c %a /tmp/rbw-it/broker.sock)" = "660"
+          code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /tmp/rbw-it/broker.sock http://localhost/health)
+          test "$code" = "200"
+          kill "$upid"
+          wait "$upid" 2>/dev/null || true

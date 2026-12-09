@@ -15,7 +15,6 @@ mod error;
 mod server;
 mod token;
 mod transport;
-extern crate libc;
 mod version;
 
 use anyhow::{Context, Result};
