@@ -7,7 +7,7 @@
 > 参考上游：`doy/rbw` tag `v1.15.0`
 > 业务基线：`feat/broker-v0.1`（`1.15.0.2`、schema `1`），代码在 `broker/rbw/` 只读留存
 > 设计文档：`docs/架构设计.md`、`docs/方案对比.md`、`docs/设备授权与推送设计.md`、`docs/基线说明.md`
-> 更新时间：2026-12-09（建立 0.1.0 代码基线；许可统一为 MIT）
+> 更新时间：2026-12-09（建立 0.1.0 代码基线；许可统一为 MIT；WSL2 验证 S3 socket 语义）
 
 ## 1. 目标与边界
 
@@ -118,7 +118,7 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    | S0 | TTL/复用纯函数与校验 | ✅ 已完成（`domain/ttl.rs`） |
    | S1 | `config.rs` 校验 socket 字段 | ✅ 已完成（路径风格按平台区分） |
    | S2 | `Principal`、`peer_to_principal`、`umask_for`、路径分类 | ✅ 已完成 |
-   | S3 | bind/权限/防抢占 | 代码完成；需 Linux 实测 |
+   | S3 | bind/权限/防抢占 | ✅ WSL2 实测通过（2026-12-09，见 `docs/开发环境与验证策略.md` §3.1） |
    | S4 | `PeerUdsListener` + `Connected` 注入 principal | 未开始 |
    | S5 | 双 `serve` + 共享 signal | 骨架完成；socket 侧为空 Router |
    | S6 | 业务路由强制 `token.principal == 连接 principal` | 未开始 |
