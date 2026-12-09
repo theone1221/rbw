@@ -14,12 +14,16 @@
 ## 快速开始
 
 ```bash
+pwsh scripts\verify.ps1     # 与 CI 同口径：fmt / clippy(debug+release) / 测试
 cargo test -p rbw-broker
 cargo run -p rbw-broker -- --config broker/config.example.json doctor
 cargo run -p rbw-broker -- --config broker/config.example.json inspect
 cargo run -p rbw-broker -- --config broker/config.example.json serve --port 8891
 curl http://127.0.0.1:8891/health
 ```
+
+`runtime` 设为 `unix-socket` 时，`/health` 在 TCP 与 socket 上行为一致
+（需要 `socket_path`，仅 Unix）。
 
 ## 配置要点
 

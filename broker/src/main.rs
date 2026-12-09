@@ -83,7 +83,7 @@ enum Command {
         #[arg(long)]
         mode: Option<String>,
     },
-    /// 启动 HTTP 服务（当前只有 `/health`）。
+    /// 启动 HTTP 服务（当前只有 `/health`；Unix socket 与 TCP 共用同一组路由）。
     Serve,
 }
 

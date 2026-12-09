@@ -7,7 +7,7 @@
 > 参考上游：`doy/rbw` tag `v1.15.0`
 > 业务基线：`feat/broker-v0.1`（`1.15.0.2`、schema `1`），代码在 `broker/rbw/` 只读留存
 > 设计文档：`docs/架构设计.md`、`docs/方案对比.md`、`docs/设备授权与推送设计.md`、`docs/基线说明.md`
-> 更新时间：2026-12-09（建立 0.1.0 代码基线；许可统一为 MIT；WSL2 验证 S3 socket 语义）
+> 更新时间：2026-12-09（0.1.0 基线；WSL2 与 CI 双双验证 socket 语义；补 socket 集成测试与 release 门禁）
 
 ## 1. 目标与边界
 
@@ -29,9 +29,16 @@
 
 ## 3. 已完成（0.1.0 基线）
 
-Lint/测试：`cargo test -p rbw-broker` **85 passed**；
-`cargo clippy -p rbw-broker --all-targets -- -D warnings` 通过；
-`cargo fmt --all -- --check` 通过。
+Lint/测试（2026-12-09，HEAD `6644fb9`）：
+
+| 环境 | 单测 | `unix_socket` 集成 | clippy debug | clippy release |
+|---|---|---|---|---|
+| Windows | 85 | 跳过（`cfg(unix)`） | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 88 | ✅ 4/4 | ✅ | ✅ |
+| CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
+
+一条命令本地复现 CI：`pwsh scripts\verify.ps1`
+（fmt → clippy debug → clippy release → check release → 全量测试）。
 
 ### B0：工程与版本
 
@@ -72,22 +79,36 @@ Lint/测试：`cargo test -p rbw-broker` **85 passed**；
 - `transport::unix`：路径状态分类（缺失 / socket / 普通文件 / 符号链接 / 目录）、
   `umask_for`、目录收紧到 0755、`bind_with_policy`（只清理 socket 类型残留，
   bind 后收紧权限并按 `socket_group` chown）。
+  bind 成功后的后置步骤（chmod / group 不存在 / chown）失败时会**删除自己刚创建的
+  socket**，不留下掩盖真实错误的残留（`finalize_socket`）。
 - 平台耦合只在 `transport::unix`；其余模块跨平台可测。
 
 ### B5：服务与命令
 
 - HTTP：`/health` 返回版本、参考上游、runtime、backend 解锁状态；locked 时 503 + `degraded`。
-- TCP 路由永久只有 `/health`；启用 socket 时双 listener 共用 `try_join!`。
+- TCP 与 Unix socket 共用同一个 router；`runtime=unix-socket` 时两个 listener
+  `try_join!` 并共享 Ctrl-C。
 - CLI：`version` / `doctor` / `inspect [secret]` / `check-audit` / `probe` /
   `get [--reveal]` / `request` / `approve` / `serve`；`--bind` / `--port` 全局覆盖。
 - `get` 审计只记元数据（secret 名、tier、principal、耗时、错误码），不记值。
 
+### B6：验证基建
+
+- `broker/tests/unix_socket.rs`（`cfg(unix)`）：启动真实二进制，断言���留 socket 被替换、
+  权限 `0660`、UDS 与 TCP 的 `/health` 均为 200 且 `/secret/<name>` 为 404、
+  普通文件占位拒绝启动且不被改动、`socket_group` 不存在拒绝启动、`runtime=tcp` 拒绝
+  `socket_path`。
+- `scripts/verify.ps1`：fmt → clippy(debug) → clippy(release) → check(release) → 全量测试。
+- CI（`.github/workflows/ci.yml`）：`lint`（含 release 两道）、`test-{linux,windows,macos}`、
+  `socket-it`（TCP `/health` 200 + 404、UDS `/health` 200 + 权限 660）。
+
 ## 4. 验证
 
 ```bash
+pwsh scripts\verify.ps1          # 与 CI 同口径，一条命令跑完
 cargo test -p rbw-broker
 cargo clippy -p rbw-broker --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo clippy -p rbw-broker --release --all-targets -- -D warnings
 cargo run -p rbw-broker -- --config broker/config.example.json doctor
 ```
 
@@ -95,6 +116,7 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 - `get demo-readonly`：默认打印掩码，`--reveal` 打印真实值（fake 后端）。
 - `request headscale-api --ttl 9999`：`effective_ttl=300s`（报大无收益）。
 - `approve headscale-api --ttl 120 --approved-ttl 600`：拒绝（不得放大）。
+- `runtime=unix-socket`：socket 权限 `0660`，UDS 与 TCP 上 `/health` 都返回 200。
 
 ## 5. 当前限制
 
@@ -103,10 +125,11 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 - **没有 SQLite**：token/request 状态机尚未移植（参考 `broker/rbw/store.rs`）。
 - **没有 principal 校验**：S4/S6 未做，socket 连接不区分调用者。
 - **没有通知**：SMTP 未移植，后续优先 ntfy。
-- **socket 业务路由未挂载**：`runtime=unix-socket` 目前只额外绑定一个空 Router，
-  因此 UDS 上连 `/health` 都是 404（WSL2 实测：权限 0660 ✅、TCP `/health` 200 ✅、UDS 404）。
-  M3 S5 只需把 `Router::new()` 换成共享 router。
-- **Windows 无 socket 实测**：相关逻辑仅有 `cfg(unix)` 分支与分类测试。
+- **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，
+  因此 UDS 上只有 `/health`（200）。业务路由（`/issue`、`/request`、`/secret/<name>`）
+  仍待 M3 落地。
+- **Windows 无 socket 实测**：Windows 上 `tests/unix_socket.rs` 整体被 `cfg(unix)` 跳过，
+  socket 行为只能靠 Linux（WSL / CI ubuntu）证明。
 - **`probe`/`get` 走的是进程内后端**：不经过 broker 进程，M3 后改为 HTTP。
 - **未部署**：生产仍是旧 Python `secrets-broker`。
 - **参考提交未核对**：`REFERENCE_COMMIT` 待上游复核后填写（见 `docs/基线说明.md` §4）。
@@ -120,11 +143,11 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    | S0 | TTL/复用纯函数与校验 | ✅ 已完成（`domain/ttl.rs`） |
    | S1 | `config.rs` 校验 socket 字段 | ✅ 已完成（路径风格按平台区分） |
    | S2 | `Principal`、`peer_to_principal`、`umask_for`、路径分类 | ✅ 已完成 |
-   | S3 | bind/权限/防抢占 | ✅ WSL2 实测通过（2026-12-09，见 `docs/开发环境与验证策略.md` §3.1） |
+   | S3 | bind/权限/防抢占 | ✅ WSL2 + CI 实测（含失败时清理残留） |
    | S4 | `PeerUdsListener` + `Connected` 注入 principal | 未开始 |
-   | S5 | 双 `serve` + 共享 signal | 骨架完成；socket 侧为空 Router |
+   | S5 | 双 `serve` + 共享 signal | ✅ TCP 与 UDS 共用 router；CI 断言 UDS `/health` 200 |
    | S6 | 业务路由强制 `token.principal == 连接 principal` | 未开始 |
-   | S7 | 文档与 TODO 同步 | 进行中（本文档） |
+   | S7 | 文档与 TODO 同步 | ✅ 本轮完成 |
 
 2. **M3 业务落地**
    - 移植 `broker/rbw/store.rs` 的状态机并升级到 schema `2`；
