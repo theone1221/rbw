@@ -93,6 +93,8 @@ jobs:
           ./target/release/rbw-broker --config broker/config.example.json doctor
           ./target/release/rbw-broker --config broker/config.example.json --port 18891 serve &
           pid=$!
+          # 先声明，后面 socket 用例会赋值；runner 的 bash 开了 nounset
+          upid=
           trap 'kill $pid $upid 2>/dev/null || true' EXIT
           for _ in $(seq 1 50); do
             if curl -fsS http://127.0.0.1:18891/health > health.json; then break; fi
