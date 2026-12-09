@@ -103,7 +103,9 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 - **没有 SQLite**：token/request 状态机尚未移植（参考 `broker/rbw/store.rs`）。
 - **没有 principal 校验**：S4/S6 未做，socket 连接不区分调用者。
 - **没有通知**：SMTP 未移植，后续优先 ntfy。
-- **socket 业务路由未挂载**：`runtime=unix-socket` 目前只额外绑定一个空 Router。
+- **socket 业务路由未挂载**：`runtime=unix-socket` 目前只额外绑定一个空 Router，
+  因此 UDS 上连 `/health` 都是 404（WSL2 实测：权限 0660 ✅、TCP `/health` 200 ✅、UDS 404）。
+  M3 S5 只需把 `Router::new()` 换成共享 router。
 - **Windows 无 socket 实测**：相关逻辑仅有 `cfg(unix)` 分支与分类测试。
 - **`probe`/`get` 走的是进程内后端**：不经过 broker 进程，M3 后改为 HTTP。
 - **未部署**：生产仍是旧 Python `secrets-broker`。
