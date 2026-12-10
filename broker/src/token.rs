@@ -10,13 +10,19 @@ const ACCESS_PREFIX: &str = "sb_a_";
 pub const REQUEST_PREFIX: &str = "sb_req_";
 const TOKEN_BYTES: usize = 32;
 const REQUEST_BYTES: usize = 24;
-const ID_BYTES: usize = 8;
+/// 库内主键长度：8 字节只有 64 位，碰撞概率在毫秒级时间戳下不可忽略。
+const ID_BYTES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct IssuedToken {
     pub value: String,
     pub hash: String,
     pub id: String,
+}
+
+/// 只生成主键，不带凭证语义。
+pub fn new_id() -> String {
+    hex(&random_bytes(ID_BYTES))
 }
 
 pub fn issue_access_token() -> IssuedToken {
@@ -83,6 +89,8 @@ mod tests {
         assert_eq!(token.hash, hash_token(&token.value));
         assert_eq!(token.hash.len(), 64);
         assert_eq!(token.id.len(), ID_BYTES * 2);
+        assert_eq!(new_id().len(), ID_BYTES * 2);
+        assert_ne!(new_id(), new_id());
     }
 
     #[test]

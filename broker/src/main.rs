@@ -13,10 +13,12 @@ mod config;
 mod domain;
 mod error;
 mod server;
-extern crate libc;
+mod store;
 mod token;
 mod transport;
 mod version;
+
+extern crate libc;
 
 use anyhow::{Context, Result};
 use backend::BackendHandle;
