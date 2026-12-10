@@ -79,10 +79,24 @@ impl Mode {
         }
     }
 
-    /// 只有 low 档且显式要求时才是 `reuse`。
+    /// 系统收口：未显式要求时一律 `single`。
+    ///
+    /// 这里是**系统缺省**语义，不是审批决策：medium 没有审批人，`reuse` 永远不成立；
+    /// high 由审批人显式批准，走 [`Mode::approve`]，不经过本函数。
     pub fn resolve(tier: Tier, requested: Option<Mode>) -> Self {
         match requested {
             Some(Self::Reuse) if tier.allows_reuse() => Self::Reuse,
+            _ => Self::Single,
+        }
+    }
+
+    /// 审批人的显式决定：high / low 都允许 `reuse`，medium 没有审批环节，恒为 `single`。
+    ///
+    /// 调用方必须在**显式**传入 `Some(Reuse)` 时才走这里；缺省仍走 [`Mode::resolve`]，
+    /// 避免"没表态"被当成"批准复用"。
+    pub fn approve(tier: Tier, requested: Option<Mode>) -> Self {
+        match requested {
+            Some(Self::Reuse) if tier != Tier::Medium => Self::Reuse,
             _ => Self::Single,
         }
     }
@@ -130,5 +144,15 @@ mod tests {
         assert_eq!(Mode::resolve(Tier::High, Some(Mode::Reuse)), Mode::Single);
         assert_eq!(Mode::resolve(Tier::Low, Some(Mode::Single)), Mode::Single);
         assert_eq!(Mode::resolve(Tier::Low, None), Mode::Single);
+    }
+
+    #[test]
+    fn approver_may_grant_reuse_to_high_but_not_medium() {
+        assert_eq!(Mode::approve(Tier::High, Some(Mode::Reuse)), Mode::Reuse);
+        assert_eq!(Mode::approve(Tier::Low, Some(Mode::Reuse)), Mode::Reuse);
+        assert_eq!(Mode::approve(Tier::Medium, Some(Mode::Reuse)), Mode::Single);
+        // 未显式表态时仍然 single：缺省不等于批准复用。
+        assert_eq!(Mode::approve(Tier::High, None), Mode::Single);
+        assert_eq!(Mode::approve(Tier::High, Some(Mode::Single)), Mode::Single);
     }
 }

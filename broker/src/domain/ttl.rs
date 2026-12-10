@@ -68,6 +68,20 @@ pub fn resolve_grant(
     })
 }
 
+/// 审批人显式决定的 grant：`mode` 走 [`Mode::approve`]，high 档也能批准 `reuse`。
+pub fn resolve_approved_grant(
+    tier: Tier,
+    requested_ttl: i64,
+    approved: Option<i64>,
+    requested_mode: Option<Mode>,
+) -> Result<Grant> {
+    let ttl = approved_ttl(tier, requested_ttl, approved)?;
+    Ok(Grant {
+        ttl,
+        mode: Mode::approve(tier, requested_mode),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +134,20 @@ mod tests {
         assert_eq!(grant.mode, Mode::Reuse);
 
         assert!(resolve_grant(Tier::High, 60, Some(600), None).is_err());
+    }
+
+    #[test]
+    fn approved_grant_allows_high_reuse() {
+        let grant = resolve_approved_grant(Tier::High, 60, None, Some(Mode::Reuse)).unwrap();
+        assert_eq!(grant.ttl, 60);
+        assert_eq!(grant.mode, Mode::Reuse);
+
+        // 未显式批准时仍是 single。
+        let grant = resolve_approved_grant(Tier::High, 60, None, None).unwrap();
+        assert_eq!(grant.mode, Mode::Single);
+
+        // medium 没有审批环节，reuse 不成立。
+        let grant = resolve_approved_grant(Tier::Medium, 60, None, Some(Mode::Reuse)).unwrap();
+        assert_eq!(grant.mode, Mode::Single);
     }
 }
