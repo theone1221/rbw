@@ -12,6 +12,7 @@ mod commands;
 mod config;
 mod domain;
 mod error;
+mod peer;
 mod server;
 mod store;
 mod token;

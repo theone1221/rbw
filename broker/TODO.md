@@ -33,12 +33,12 @@ Lint/测试（2026-12-10，状态机落地后）：
 
 | 环境 | 单测 | `unix_socket` 集成 | clippy debug | clippy release |
 |---|---|---|---|---|
-| Windows | 124 | 跳过（`cfg(unix)`） | ✅ | ✅ |
-| WSL2 Ubuntu 24.04 | 127 | ✅ 4/4 | ✅ | ✅ |
+| Windows | 130 | 跳过（`cfg(unix)`） | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 133 | ✅ 4/4 | ✅ | ✅ |
 | CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
 
-2026-12-09 基线（HEAD `6644fb9`）为 Windows 85 / WSL 88；12-10 存储层落地后
-Windows 113 / WSL 116；本轮补齐用例后 Windows 124 / WSL 127（存储层 49 例）。
+演进：12-09 基线（HEAD `6644fb9`）Windows 85 / WSL 88 → 12-10 存储层 Windows 113 /
+WSL 116 → 补用例 Windows 124 / WSL 127 → S4 连接身份 Windows 130 / WSL 133。
 
 一条命令本地复现 CI：`pwsh scripts\verify.ps1`
 （fmt → clippy debug → clippy release → check release → 全量测试）。
@@ -145,6 +145,26 @@ Windows 113 / WSL 116；本轮补齐用例后 Windows 124 / WSL 127（存储层 
   会自锁死（已改为先释放 guard）；同一 `label` 的申请会按去重规则复用，用例需用
   不同 label 隔离。
 
+### B9：S4 连接身份（`broker/src/peer.rs` + `transport::unix::PeerUdsListener`）
+
+- `PeerUdsListener` 包装 `tokio::net::UnixListener`，在 **accept 时刻**取
+  `SO_PEERCRED` 快照，作为 `Listener::Addr` 返回；`Connected<IncomingStream>`
+  直接把它当"地址"解出来。语义因此固定在连接建立时，keep-alive 多请求共享同一
+  principal（§4.3、§8.3）。
+- 为什么不用 `ListenerExt::tap_io`：它只给 `&mut UnixStream`，没有地方挂
+  per-connection 扩展。
+- `into_make_service_with_connect_info` 只保证**提取器**拿到 `ConnectInfo`，
+  不会写进请求扩展；因此 UDS 路由多挂了一层 `attach_peer_principal` 中间件，
+  把 `ConnectInfo<PrincipalExt>` 搬进 `parts.extensions`。
+- `PrincipalExt(Option<Principal>)` 故意不实现 `Default`：axum 的
+  `FromRequestParts for Option<T>` 会把注入失败变成"没有 principal"，拒绝逻辑会
+  因此退化成放行。取不到凭据时注入 `None`，提取器直接 500，不猜身份。
+- 新增 `/whoami`（调试）：UDS 返回 `{"principal":"uid:<n>"}`，TCP 返回
+  `{"principal":null}`。端到端断言两条传输互不串味，并验证 principal 就是对端 uid。
+- 修掉测试自身的并发缺陷：`tests/unix_socket.rs` 四个用例原先共用 `PORT = 18893`，
+  `cargo test` 并发执行时会连上别人的 broker（表现为 socket 权限读到 `0755`）。
+  现在每个用例 `free_port()` 取独立端口，并通过 `--port` 覆盖。WSL 连跑 3 次稳定。
+
 ## 4. 验证
 
 ```bash
@@ -167,7 +187,8 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
   `request` / `approve` 只做规划校验，不落库。
 - **状态机已就绪但未接线**：`store::StoreService` 覆盖签发/申请/审批/换取/撤销/过期，
   尚未被 `serve` 与 CLI 调用；`token_db` 目前只在单测里打开。
-- **没有 principal 校验**：S4/S6 未做，socket 连接不区分调用者。
+- **principal 已注入、尚未校验**：S4 已让 socket 连接带上 `uid:<n>`（见 B9），
+  但业务路由还是占位，S6「`token.principal == 连接 principal`」随路由一起做。
 - **没有通知**：SMTP 未移植，后续优先 ntfy。
 - **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，
   因此 UDS 上只有 `/health`（200）。业务路由（`/issue`、`/request`、`/secret/<name>`）
@@ -188,7 +209,7 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    | S1 | `config.rs` 校验 socket 字段 | ✅ 已完成（路径风格按平台区分） |
    | S2 | `Principal`、`peer_to_principal`、`umask_for`、路径分类 | ✅ 已完成 |
    | S3 | bind/权限/防抢占 | ✅ WSL2 + CI 实测（含失败时清理残留） |
-   | S4 | `PeerUdsListener` + `Connected` 注入 principal | 未开始 |
+   | S4 | `PeerUdsListener` + `Connected` 注入 principal | ✅ 已完成（见 B9） |
    | S5 | 双 `serve` + 共享 signal | ✅ TCP 与 UDS 共用 router；CI 断言 UDS `/health` 200 |
    | S6 | 业务路由强制 `token.principal == 连接 principal` | 未开始 |
    | S7 | 文档与 TODO 同步 | ✅ 本轮完成 |

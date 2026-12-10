@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PORT: u16 = 18893;
-
 fn broker_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_rbw-broker"))
 }
@@ -74,10 +72,19 @@ fn write_config(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
-fn spawn(config: &Path) -> Running {
+/// 每个用例用独立端口：`cargo test` 默认并发跑，共享端口会让某个用例
+/// 连上别人的 broker，看到的 socket 权限自然对不上。
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind 临时端口");
+    listener.local_addr().expect("读取临时端口").port()
+}
+
+fn spawn(config: &Path, port: u16) -> Running {
     let child = Command::new(broker_bin())
         .arg("--config")
         .arg(config)
+        .arg("--port")
+        .arg(port.to_string())
         .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -86,10 +93,12 @@ fn spawn(config: &Path) -> Running {
     Running(Some(child))
 }
 
-fn run_until_exit(config: &Path) -> i32 {
+fn run_until_exit(config: &Path, port: u16) -> i32 {
     let mut child = Command::new(broker_bin())
         .arg("--config")
         .arg(config)
+        .arg("--port")
+        .arg(port.to_string())
         .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -153,14 +162,15 @@ fn assert_healthy(body: &str, expected_runtime: &str) {
 fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("broker.sock");
+    let port = free_port();
     // 模拟上一次崩溃后遗留的 socket 文件。
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
 
     let config = write_config(
         dir.path(),
-        &config_json(dir.path(), &socket, "unix-socket", &own_group(), PORT),
+        &config_json(dir.path(), &socket, "unix-socket", &own_group(), port),
     );
-    let running = spawn(&config);
+    let running = spawn(&config, port);
 
     assert!(
         wait_for(|| socket.exists(), Duration::from_secs(15)),
@@ -187,13 +197,28 @@ fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
     let (status, _) = uds_get(&socket, "/secret/demo").expect("UDS /secret");
     assert_eq!(status, 404, "业务路由未实现前应为 404");
 
+    let (status, body) = uds_get(&socket, "/whoami").expect("UDS /whoami");
+    assert_eq!(status, 200, "UDS /whoami 应 200，body={body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let expected = format!("uid:{}", unsafe { libc::geteuid() });
+    assert_eq!(
+        value["principal"], expected,
+        "socket 连接的 principal 应是对端 uid"
+    );
+
     assert!(
-        wait_for(|| tcp_get(PORT, "/health").is_ok(), Duration::from_secs(10)),
+        wait_for(|| tcp_get(port, "/health").is_ok(), Duration::from_secs(10)),
         "TCP 未就绪"
     );
-    let (status, body) = tcp_get(PORT, "/health").expect("TCP /health");
+    let (status, body) = tcp_get(port, "/health").expect("TCP /health");
     assert_eq!(status, 200);
     assert_healthy(&body, "unix-socket");
+
+    // TCP 没有连接身份：不能把 UDS 的 principal 泄漏到另一条传输上。
+    let (status, body) = tcp_get(port, "/whoami").expect("TCP /whoami");
+    assert_eq!(status, 200);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    assert!(value["principal"].is_null(), "TCP 不应带 principal: {body}");
 
     drop(running);
 }
@@ -202,13 +227,14 @@ fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
 fn regular_file_at_socket_path_refuses_to_start() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("broker.sock");
+    let port = free_port();
     std::fs::write(&socket, b"do not touch").unwrap();
     let config = write_config(
         dir.path(),
-        &config_json(dir.path(), &socket, "unix-socket", "", PORT),
+        &config_json(dir.path(), &socket, "unix-socket", "", port),
     );
 
-    assert_eq!(run_until_exit(&config), 1, "应以非零状态退出");
+    assert_eq!(run_until_exit(&config, port), 1, "应以非零状态退出");
     assert_eq!(std::fs::read(&socket).unwrap(), b"do not touch");
 }
 
@@ -216,6 +242,7 @@ fn regular_file_at_socket_path_refuses_to_start() {
 fn missing_socket_group_refuses_to_start() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("broker.sock");
+    let port = free_port();
     let config = write_config(
         dir.path(),
         &config_json(
@@ -223,12 +250,12 @@ fn missing_socket_group_refuses_to_start() {
             &socket,
             "unix-socket",
             "rbw-no-such-group",
-            PORT,
+            port,
         ),
     );
 
     assert_eq!(
-        run_until_exit(&config),
+        run_until_exit(&config, port),
         1,
         "不存在的 socket_group 必须拒绝启动"
     );
@@ -239,13 +266,14 @@ fn missing_socket_group_refuses_to_start() {
 fn tcp_runtime_rejects_socket_path() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("broker.sock");
+    let port = free_port();
     let config = write_config(
         dir.path(),
-        &config_json(dir.path(), &socket, "tcp", "", PORT),
+        &config_json(dir.path(), &socket, "tcp", "", port),
     );
 
     assert_eq!(
-        run_until_exit(&config),
+        run_until_exit(&config, port),
         1,
         "runtime=tcp 时设置 socket_path 必须报错"
     );

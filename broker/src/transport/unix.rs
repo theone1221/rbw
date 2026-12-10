@@ -192,6 +192,95 @@ pub fn bind_with_policy(_path: &Path, _socket_mode: &str, _socket_group: &str) -
     bail!("unix socket 仅在 Unix 平台可用")
 }
 
+/// 在 accept 时刻快照对端凭据的 Unix listener。
+///
+/// 为什么不用 `axum::serve::ListenerExt::tap_io`：它只能拿到 `&mut UnixStream`，
+/// 没有地方挂 per-connection 的扩展；而 `axum::serve::serve` 会把地址交给
+/// `ConnectInfo<Addr>`，所以把 principal 放进地址、由 `IntoResponseParts` 注入到
+/// 请求扩展里，是唯一不需要改写 hyper 的路径。
+///
+/// principal 语义因此固定在**连接建立时**：同一个 keep-alive 连接的多个请求共享
+/// 同一个 uid，请求阶段不再重查（见 `docs/架构设计.md` §4.3、§8.3）。
+#[cfg(unix)]
+pub struct PeerUdsListener {
+    inner: tokio::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl PeerUdsListener {
+    pub fn new(inner: tokio::net::UnixListener) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(unix)]
+impl axum::serve::Listener for PeerUdsListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = crate::peer::PrincipalExt;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let result = tokio::net::UnixListener::accept(&self.inner).await;
+            match result {
+                Ok((stream, _addr)) => {
+                    let principal = peer_principal(&stream);
+                    return (stream, principal);
+                }
+                Err(error) => {
+                    // 连接级错误不该杀掉 listener；只有资源耗尽这类错误才值得退避。
+                    if is_resource_exhausted(&error) {
+                        log::warn!("accept 失败（资源受限），稍后重试: {error}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    } else {
+                        log::debug!("accept 失败，继续: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        // axum 只在 `ConnectInfo` 解码时用到地址；UDS 走 `Connected` 实现，
+        // 这条路径不会被调用，保留下面的错误分支仅为了满足 trait。
+        Err(std::io::Error::other(
+            "PeerUdsListener 的地址位被 principal 占用，请使用 Connected 解码",
+        ))
+    }
+}
+
+/// axum 的 `ConnectInfo<T>` 用 `Connected<IncomingStream>` 取地址；
+/// 对 UDS 而言"地址"就是 accept 时快照的 principal，因此直接返回它。
+#[cfg(unix)]
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, PeerUdsListener>>
+    for crate::peer::PrincipalExt
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, PeerUdsListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+/// 连接时刻的对端 uid → principal；取不到凭据时**不猜**，直接让注入失败。
+#[cfg(unix)]
+fn peer_principal(stream: &tokio::net::UnixStream) -> crate::peer::PrincipalExt {
+    match stream.peer_cred() {
+        // `uid_t` 在 Linux/macOS 上都是 u32，无需再做一次可失败的转换。
+        Ok(cred) => crate::peer::PrincipalExt(Some(crate::domain::peer_to_principal(cred.uid()))),
+        Err(error) => {
+            // 拿不到凭据时不能编一个身份出来：注入 None，路由层会以 500 拒绝。
+            log::warn!("取 socket 对端凭据失败: {error}");
+            crate::peer::PrincipalExt::missing()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_resource_exhausted(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
 /// 建立连接的对端 uid。
 #[cfg(unix)]
 pub fn peer_uid<F>(peer_cred: F) -> Option<u32>
