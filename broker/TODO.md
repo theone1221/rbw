@@ -29,13 +29,16 @@
 
 ## 3. 已完成（0.1.0 基线）
 
-Lint/测试（2026-12-09，HEAD `6644fb9`）：
+Lint/测试（2026-12-10，状态机落地后）：
 
 | 环境 | 单测 | `unix_socket` 集成 | clippy debug | clippy release |
 |---|---|---|---|---|
-| Windows | 85 | 跳过（`cfg(unix)`） | ✅ | ✅ |
-| WSL2 Ubuntu 24.04 | 88 | ✅ 4/4 | ✅ | ✅ |
+| Windows | 124 | 跳过（`cfg(unix)`） | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 127 | ✅ 4/4 | ✅ | ✅ |
 | CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
+
+2026-12-09 基线（HEAD `6644fb9`）为 Windows 85 / WSL 88；12-10 存储层落地后
+Windows 113 / WSL 116；本轮补齐用例后 Windows 124 / WSL 127（存储层 49 例）。
 
 一条命令本地复现 CI：`pwsh scripts\verify.ps1`
 （fmt → clippy debug → clippy release → check release → 全量测试）。
@@ -102,6 +105,46 @@ Lint/测试（2026-12-09，HEAD `6644fb9`）：
 - CI（`.github/workflows/ci.yml`）：`lint`（含 release 两道）、`test-{linux,windows,macos}`、
   `socket-it`（TCP `/health` 200 + 404、UDS `/health` 200 + 权限 660）。
 
+### B7：存储层（`broker/src/store/`，schema 2）
+
+- 依赖：`rusqlite 0.40.2`（`bundled`，MSRV 1.82 下可用的最后一个版本），部署机无需
+  `libsqlite3-dev`；WAL + `synchronous=FULL` + `busy_timeout=5s`。
+- `migrations.rs`：`schema_migrations` 版本表，迁移按序追加、整体事务；库存版本高于程序
+  支持版本时**拒绝启动**；v1 建 `tokens` / `requests`，v2 追加
+  `requested_ttl` / `approved_ttl` / `mode` / `superseded_by` / `tier` / `request_id` /
+  `replay_key`，并用触发器把 `state` / `mode` / `tier` / `force` 收口到合法取值。
+- `model.rs`（纯函数，跨平台可测）：`TokenRow::admit` 统一判定
+  principal 不一致 / 已撤销 / 已过期 / 次数用尽；`reuse` 每次按 `now + tier_max` 重算；
+  `approve_state` / `deny_state` 强制 pending 且**默认禁止自批**。
+- `db.rs`：`Mutex<Connection>` 串行化读写；只按哈希查 token，明文不入库。
+- `service.rs`：`issue` / `request` / `approve` / `deny` / `exchange` / `admit_token` /
+  `revoke` / `sweep`；`request` 对同 principal+secret+label 的活跃请求去重；
+  `exchange` 只能由 requester 换取，`single` 换完即 `consumed`。
+- 修掉一个真实缺陷：主键原用 8 字节随机（64 位），同毫秒内重复申请会因主键碰撞被
+  静默忽略；改为 128 位 `token::new_id()`，并加 `expires_at=300` 断言覆盖。
+
+### B8：用例补齐与一致性修正（2026-12-10）
+
+- **high 档 `reuse` 静默降级**：`approve(mode=Reuse)` 原先被 `Mode::resolve` 收成
+  `single`，与 §5.1 不符。新增 `Mode::approve`（high/low 可 `reuse`，medium 恒
+  `single`）与 `ttl::resolve_approved_grant`，审批路径改用它；缺省仍走 `resolve`，
+  「没表态」不会被当成「批准复用」。
+- **`validate_token` 与审批决策矛盾**：原来 `!tier.allows_reuse()` 就拒 `max_uses=0`，
+  导致 high 档 reuse 审批通过却兑换失败。改为只拦 medium。
+- **`sweep` 增加凭证过期**：原实现只扫 `requests`，过期凭证在库里永远是「有效」。
+  新增 `Store::expire_tokens`（置 `revoked_at` + `revoked_reason='expired'`），
+  `sweep` 返回 `(过期请求数, 过期凭证数)`。
+- 补齐原先零覆盖的接口：`list_tokens`（含 principal 过滤）、`find_token_by_replay`、
+  `supersede`（含幂等）、磁盘库重开（迁移幂等）、写入阶段被触发器拒绝。
+- 新增断言：`admit` 被拒绝时**不记次、不写 `used_at`**；high reuse 换出的凭证
+  多次可用且有效期不被推后。
+- 文档对齐：§5.2.1 补 `Mode::resolve` / `Mode::approve` / `resolve_approved_grant`
+  的对应关系，§6.2、§6.4 补 `replay_key` / `tier` 列与触发器约束；
+  `docs/开发环境与验证策略.md` 里遗留的 `broker-core` / `broker-cli` 改为 `rbw-broker`。
+- 用例自身的坑：在持有 `store.conn.lock()` 的同一线程里再调 `store.find_token()`
+  会自锁死（已改为先释放 guard）；同一 `label` 的申请会按去重规则复用，用例需用
+  不同 label 隔离。
+
 ## 4. 验证
 
 ```bash
@@ -122,7 +165,8 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 
 - **业务路由未实现**：`/request`、`/secret/<name>`、`/approve` 仍是占位；现有
   `request` / `approve` 只做规划校验，不落库。
-- **没有 SQLite**：token/request 状态机尚未移植（参考 `broker/rbw/store.rs`）。
+- **状态机已就绪但未接线**：`store::StoreService` 覆盖签发/申请/审批/换取/撤销/过期，
+  尚未被 `serve` 与 CLI 调用；`token_db` 目前只在单测里打开。
 - **没有 principal 校验**：S4/S6 未做，socket 连接不区分调用者。
 - **没有通知**：SMTP 未移植，后续优先 ntfy。
 - **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，
@@ -150,8 +194,8 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    | S7 | 文档与 TODO 同步 | ✅ 本轮完成 |
 
 2. **M3 业务落地**
-   - 移植 `broker/rbw/store.rs` 的状态机并升级到 schema `2`；
-   - `/issue`、`/request`、`/approve`、`/deny`、`/secret/<name>`；
+   - ~~移植状态机并升级到 schema `2`~~ ✅ 已完成（`broker/src/store/`，B7）；
+   - `/issue`、`/request`、`/approve`、`/deny`、`/secret/<name>` 接上 `StoreService`；
    - 后端错误 → `ErrorCode` → 状态码（`status_for` 已就绪）；
    - `issue` 只允许 `broker-admin`。
 
