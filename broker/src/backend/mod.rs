@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 pub mod cli;
 pub mod fake;
+pub mod http;
 
 use crate::domain::{SecretRef, SecretValue};
 use anyhow::Result;
