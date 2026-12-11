@@ -99,7 +99,10 @@ jobs:
           cargo build -p rbw-broker --release
           ./target/release/rbw-broker --version
           ./target/release/rbw-broker --config broker/config.example.json doctor
-          ./target/release/rbw-broker --config broker/config.example.json --port 18891 serve &
+          # config.example.json 指向 /opt/rbw-broker；serve 启动时会打开 token DB，直接用它无法绑定。
+          mkdir -p /tmp/rbw-it
+          sed -e 's#/opt/rbw-broker/#/tmp/rbw-it/#g' broker/config.example.json > tcp.json
+          ./target/release/rbw-broker --config tcp.json --port 18891 serve &
           pid=$!
           # 先声明，后面 socket 用例会赋值；runner 的 bash 开了 nounset
           upid=
