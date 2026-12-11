@@ -32,7 +32,7 @@ curl http://127.0.0.1:8891/health
 |---|---|---|
 | `port` | `8891` | 与旧实现（`8890`）区分 |
 | `runtime` | `tcp` | `unix-socket` 为可选强化，仅 Unix |
-| `backend` | `fake` | `fake`（本地）/ `cli`（对拍 `rbw`）/ `http`（sidecar） |
+| `backend` | `fake` | `fake`（本地）/ `cli`（对拍 `rbw`）/ `http`（sidecar，需 `backend_url` + `backend_token_env`） |
 | `secrets.<name>.tier` | — | 必须是 `high` / `medium` / `low` |
 | `socket_mode` | `0660` | 只接受 `0600` / `0660` |
 

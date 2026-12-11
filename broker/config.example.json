@@ -10,6 +10,12 @@
   "socket_group": "",
   "backend": "fake",
   "backend_bin": "rbw",
+  "backend_url": "",
+  "backend_token_env": "",
+  "ntfy_base": "",
+  "ntfy_topic": "",
+  "ntfy_token_env": "",
+  "admin_principal": "",
   "backend_timeout_ms": 5000,
   "secrets": {
     "demo-readonly": {

@@ -207,6 +207,34 @@ async fn http_backend_surfaces_an_unreachable_sidecar() {
     assert!(backend.get(&reference()).await.is_err());
 }
 
+/// 配置层的契约：`backend = "http"` 必须能被 `Config::validate` 接受，
+/// 而缺 URL 或缺 token 变量名必须被拒绝——否则启动期就少了一道闸。
+#[test]
+fn http_backend_is_a_valid_configuration() {
+    use rbw_broker::config::Config;
+
+    let base = Config {
+        backend: "http".to_owned(),
+        backend_url: "http://127.0.0.1:8877".to_owned(),
+        backend_token_env: "RBW_SIDECAR_TOKEN".to_owned(),
+        ..Default::default()
+    };
+    base.validate().expect("完整配置应当合法");
+
+    let mut missing_url = base.clone();
+    missing_url.backend_url = String::new();
+    assert!(missing_url.validate().is_err());
+
+    let mut missing_env = base.clone();
+    missing_env.backend_token_env = String::new();
+    assert!(missing_env.validate().is_err());
+
+    // 别的后端不允许顺便写 http 专用字段。
+    let mut fake_with_url = base.clone();
+    fake_with_url.backend = "fake".to_owned();
+    assert!(fake_with_url.validate().is_err());
+}
+
 #[tokio::test]
 async fn fake_backend_satisfies_the_same_contract() {
     // Fake 只用来保证契约测试本身可复用：解锁 → 取值。

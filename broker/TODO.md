@@ -220,6 +220,19 @@ S4 130/133 → 并行分支 137/140 → 接缝 + 业务路由 148/151 →
 导致 UDS `/health` 变 404——由既有集成测试抓到；`/secret` 的断言也从 404 更新为
 401（路由已存在，"没有凭证"与"没有路由"必须能区分）。
 
+### B12：HttpBackend 接线（2026-12-11）
+
+- `build_backend` 增加 `http` 分支：共享 token 只从 `backend_token_env` 指定的
+  环境变量读取（写进 config 就等于写进版本库与备份），变量缺失或为空时**启动即失败**。
+- `config`：`backend = "http"` 需要 `backend_url` + `backend_token_env`；非 http 后端
+  **不允许**顺手写这两个字段（避免"看起来生效"）。URL 必须 http(s) 且有非空主机——
+  `url` crate 把 `http://:9` 解析成 `host = Some("")`，只判 `is_none()` 会漏。
+- `doctor` 在 http 后端下额外打印 `backend url` 与 `backend token env`，冒烟确认：
+  有 token → `backend: http` + `backend status: error (upstream)`（侧车未起，符合预期）；
+  无 token → `Error: 环境变量 RBW_SIDECAR_TOKEN 未设置`，进程未进入监听。
+- `config.example.json` 补上全部新字段（默认空值，保持 `backend = "fake"` 可开箱运行）。
+
+
 ## 4. 验证
 
 ```bash
@@ -249,11 +262,11 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
   `config.admin_principal` 与连接 principal 相同；为空时返回 403 而不是放行。
 - **通知已接线**：`/request` 新建时调用 `Notifier`；未配置 ntfy 时退化为
   `RecordingNotifier`。通知失败只记 warn，申请仍然落库。
-- **HttpBackend 只做了客户端与契约**：`backend = "http"` 还不在 `Config::validate`
-  的白名单里，M3.5 接线时才开放。
-- **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，
-  因此 UDS 上只有 `/health`（200）。业务路由（`/issue`、`/request`、`/secret/<name>`）
-  仍待 M3 落地。
+- **HttpBackend 已接线**：`backend = "http"` 在 `Config::validate` 白名单内，共享
+  token 只从 `backend_token_env` 指定的环境变量读取；缺失或为空时**启动即失败**，
+  不会拖到第一次取密钥。
+- **socket 业务路由已挂载**：UDS 上是 `router()` 与 `routes::router()` 的合并，
+  `/health` 两条传输等价；TCP 上业务路由一律 404（有集成断言）。
 - **Windows 无 socket 实测**：Windows 上 `tests/unix_socket.rs` 整体被 `cfg(unix)` 跳过，
   socket 行为只能靠 Linux（WSL / CI ubuntu）证明。
 - **`probe`/`get` 走的是进程内后端**：不经过 broker 进程，M3 后改为 HTTP。
@@ -281,10 +294,10 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    - 后端错误 → `ErrorCode` → 状态码（`status_for` 已就绪）；
    - `issue` 只允许 `broker-admin`。
 
-3. **M3.5（可选）：HttpBackend + contract 测试**
-   - ✅ 客户端与契约测试已完成（B10：`backend/http.rs`、`tests/backend_contract.rs`）；
-   - 待办：`Config::validate` 放开 `backend = "http"`，补 `backend_url` / 共享 token 配置；
-   - sidecar 只绑 `127.0.0.1` + 共享 token（客户端已按 Bearer 实现）。
+3. **M3.5：HttpBackend 接线**
+   - ✅ 客户端、契约测试、配置校验与 `build_backend` 接线均已完成（B12）；
+   - 待办：真实 sidecar 联调；`probe` / `get` 目前仍在进程内构造后端，未走 broker 路由；
+   - sidecar 只绑 `127.0.0.1` + 共享 token（客户端按 Bearer 实现，且不读环境代理）。
 
 4. **M4：ApiBackend（前提未决）**
    - 先抽 `rbw-crypto` / `rbw-client`，不复制实现；

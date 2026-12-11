@@ -167,7 +167,7 @@ impl Config {
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("backend_url 只支持 http/https：{}", self.backend_url);
         }
-        if parsed.host_str().is_none() {
+        if parsed.host_str().is_none_or(str::is_empty) {
             bail!("backend_url 缺少主机：{}", self.backend_url);
         }
         if self.backend_token_env.is_empty() {
@@ -427,6 +427,139 @@ mod tests {
         let cfg: Config =
             serde_json::from_str(r#"{"secrets":{"bad":{"tier":"low","uuid":""}}}"#).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn http_backend_fields_are_checked_together() {
+        // 缺 URL / 缺 token env 都必须报错。
+        for cfg in [
+            Config {
+                backend: "http".to_owned(),
+                ..Default::default()
+            },
+            Config {
+                backend: "http".to_owned(),
+                backend_url: "http://127.0.0.1:9".to_owned(),
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg.validate().is_err(), "{cfg:?} 应被拒绝");
+        }
+
+        // 完整配置才允许通过。
+        let ok = Config {
+            backend: "http".to_owned(),
+            backend_url: "http://127.0.0.1:9".to_owned(),
+            backend_token_env: "RBW_SIDECAR_TOKEN".to_owned(),
+            ..Default::default()
+        };
+        ok.validate().unwrap();
+
+        // 非 http 后端不允许顺手写上 http 专用字段。
+        for cfg in [
+            Config {
+                backend_url: "http://127.0.0.1:9".to_owned(),
+                ..Default::default()
+            },
+            Config {
+                backend_token_env: "X".to_owned(),
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg.validate().is_err(), "{cfg:?} 应被拒绝");
+        }
+
+        // URL 必须是 http(s) 且有主机。
+        for url in ["ftp://127.0.0.1:9", "not a url"] {
+            let cfg = Config {
+                backend: "http".to_owned(),
+                backend_url: url.to_owned(),
+                backend_token_env: "X".to_owned(),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "{url} 应被拒绝");
+        }
+
+        // 空主机：url crate 把它解析成 host = Some("")，所以必须单独判空。
+        let cfg = Config {
+            backend: "http".to_owned(),
+            backend_url: "http://:9".to_owned(),
+            backend_token_env: "X".to_owned(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "空主机应被拒绝");
+    }
+
+    #[test]
+    fn notify_fields_are_checked_together() {
+        // 只配一半必须报错，避免"看起来生效"。
+        for cfg in [
+            Config {
+                ntfy_base: "https://ntfy.sh".to_owned(),
+                ..Default::default()
+            },
+            Config {
+                ntfy_topic: "rbw".to_owned(),
+                ..Default::default()
+            },
+            Config {
+                ntfy_token_env: "TOKEN".to_owned(),
+                ..Default::default()
+            },
+        ] {
+            assert!(cfg.validate().is_err(), "{cfg:?} 应被拒绝");
+        }
+
+        let ok = Config {
+            ntfy_base: "https://ntfy.sh".to_owned(),
+            ntfy_topic: "rbw-broker_1".to_owned(),
+            ..Default::default()
+        };
+        ok.validate().unwrap();
+
+        // base 内嵌凭据、topic 含路径字符都必须拒绝。
+        assert!(Config {
+            ntfy_base: "https://user:pw@ntfy.sh".to_owned(),
+            ntfy_topic: "rbw".to_owned(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        for topic in ["a/b", "a b", "a?b", ""] {
+            assert!(
+                Config {
+                    ntfy_base: "https://ntfy.sh".to_owned(),
+                    ntfy_topic: topic.to_owned(),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "{topic:?} 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_principal_must_parse() {
+        assert!(Config {
+            admin_principal: "uid:0".to_owned(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        // 空值表示"不开放管理端"，是合法配置。
+        assert!(Config::default().validate().is_ok());
+        for bad in ["root", "uid:", "uid:abc", "0"] {
+            assert!(
+                Config {
+                    admin_principal: bad.to_owned(),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "{bad:?} 应被拒绝"
+            );
+        }
     }
 
     #[test]

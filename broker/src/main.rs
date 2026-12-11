@@ -151,7 +151,18 @@ fn build_backend(cfg: &config::Config) -> Result<BackendHandle> {
             cfg.backend_bin.clone(),
             cfg.backend_timeout_ms,
         ))),
-        other => anyhow::bail!("backend 只支持 fake / cli，得到 {other}"),
+        "http" => {
+            // 共享 token 只从环境变量读：写进 config 就等于写进版本库与备份。
+            let token = read_secret_env(&cfg.backend_token_env)?.ok_or_else(|| {
+                anyhow::anyhow!("backend=http 需要 {} 里的共享 token", cfg.backend_token_env)
+            })?;
+            Ok(Arc::new(backend::http::HttpBackend::new(
+                cfg.backend_url.clone(),
+                token,
+                cfg.backend_timeout_ms,
+            )?))
+        }
+        other => anyhow::bail!("backend 只支持 fake / cli / http，得到 {other}"),
     }
 }
 
@@ -165,6 +176,10 @@ async fn doctor(config_path: &Path) -> Result<()> {
     println!("config: ok ({})", config_path.display());
     println!("runtime: {:?}", cfg.runtime);
     println!("backend: {}", backend.name());
+    if cfg.backend == "http" {
+        println!("backend url: {}", cfg.backend_url);
+        println!("backend token env: {}", cfg.backend_token_env);
+    }
     println!("bind: {}:{}", cfg.bind, cfg.port);
     println!("socket: {}", commands::describe_socket(&cfg)?);
     println!("principal: {}", commands::local_principal());
@@ -396,6 +411,49 @@ mod tests {
             ..Default::default()
         };
         assert!(build_backend(&cfg).is_err());
+    }
+
+    /// 这些用例会读写进程环境变量，必须串行执行，否则并行测试会互相踩。
+    fn http_config(env_name: &str) -> config::Config {
+        config::Config {
+            backend: "http".to_owned(),
+            backend_url: "http://127.0.0.1:9".to_owned(),
+            backend_token_env: env_name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn http_backend_needs_the_token_from_the_environment() {
+        // 变量缺失：必须在启动期报错，而不是等到第一次取密钥。
+        std::env::remove_var("RBW_TEST_HTTP_MISSING");
+        match build_backend(&http_config("RBW_TEST_HTTP_MISSING")) {
+            Ok(_) => panic!("缺少环境变量时不应构造成功"),
+            Err(error) => assert!(
+                error.to_string().contains("RBW_TEST_HTTP_MISSING"),
+                "{error}"
+            ),
+        }
+
+        // 变量为空同样不能当成"没有 token 也行"。
+        std::env::set_var("RBW_TEST_HTTP_EMPTY", "");
+        match build_backend(&http_config("RBW_TEST_HTTP_EMPTY")) {
+            Ok(_) => panic!("空环境变量不应构造成功"),
+            Err(error) => assert!(error.to_string().contains("为空"), "{error}"),
+        }
+        std::env::remove_var("RBW_TEST_HTTP_EMPTY");
+    }
+
+    #[test]
+    fn http_backend_is_built_when_the_token_exists() {
+        std::env::set_var("RBW_TEST_HTTP_OK", "shared-token");
+        let backend = match build_backend(&http_config("RBW_TEST_HTTP_OK")) {
+            Ok(backend) => backend,
+            Err(error) => panic!("应构造成功: {error}"),
+        };
+        // `BackendHandle` 是 `dyn` 对象，没有 Debug；这里只能断言名字。
+        assert_eq!(backend.name(), "http");
+        std::env::remove_var("RBW_TEST_HTTP_OK");
     }
 
     #[test]
