@@ -38,6 +38,14 @@ jobs:
         run: cargo clippy --workspace --release --all-targets -- -D warnings
       - name: check (release)
         run: cargo check --workspace --release --all-targets
+      # 锁文件必须与清单一致：提交 Cargo.lock 的二进制项目口径下，
+      # 锁文件漂移会让 CI 与本地解析出不同的依赖树。
+      - name: lockfile is in sync
+        run: cargo check --workspace --locked
+      - name: MSRV builds
+        uses: dtolnay/rust-toolchain@1.82.0
+      - name: check on MSRV
+        run: cargo check --workspace --locked
 
   test-linux:
     name: test (ubuntu)
@@ -134,5 +142,13 @@ jobs:
           test "$(stat -c %a /tmp/rbw-it/broker.sock)" = "660"
           code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /tmp/rbw-it/broker.sock http://localhost/health)
           test "$code" = "200"
+          # S4：socket 连接的 principal 必须是调用者自己的 uid。
+          whoami=$(curl -s --unix-socket /tmp/rbw-it/broker.sock http://localhost/whoami)
+          echo "$whoami"
+          grep -q "\"principal\":\"uid:$(id -u)\"" <<<"$whoami"
+          # TCP 上没有连接身份，不能把 socket 的 principal 泄漏过去。
+          tcp_whoami=$(curl -s http://127.0.0.1:18892/whoami)
+          echo "$tcp_whoami"
+          grep -q '"principal":null' <<<"$tcp_whoami"
           kill "$upid"
           wait "$upid" 2>/dev/null || true
