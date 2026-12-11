@@ -69,3 +69,37 @@ sudo systemctl disable rbw-broker
 - 二进制签名与校验和（发布流程待定）；
 - 从旧 `secrets-broker` 迁移既有 token（旧库 schema 1 → 新 schema 2 的迁移脚本未写）；
 - 真实 Vaultwarden / rbw-agent 联调。
+
+## 附：Vaultwarden 前端加载慢的排查记录（ubuntu1，2026-12-11）
+
+**现象**：网页打开要 30s 以上，内嵌浏览器直接白屏超时。
+
+**定位过程**（都在 ubuntu1 上用 curl 实测，不靠猜）：
+
+| 检查 | 结果 | 结论 |
+|---|---|---|
+| 容器 `127.0.0.1:18080` | 200 | 服务端正常 |
+| nginx 443/8443、LE 证书 | 在听；`Verify return code: 0` | 代理与证书正常 |
+| 首屏 4 个文件 | 6,458,244 字节 | 体积大 |
+| 其中 `main.js` 单文件 | TTFB 0.036s，总 **28.76s** | 服务端快，**卡在传输** |
+| 公网下载速率 | **112 KB/s**（≈0.9 Mbps） | **硬瓶颈** |
+| `curl -H 'Accept-Encoding: gzip'` | 体积与明文完全一致 | **gzip 没生效** |
+
+**根因**：`/etc/nginx/nginx.conf` 里 `gzip on;` 是开着的，但 **`gzip_types` 整行被注释**，
+所以 JS/CSS 一律不压缩。6.46MB 原样下发，按 112KB/s 要 58s。
+
+**修复**：`deploy/nginx-vault-gzip.sh --apply`（只改 `conf.d/vault.conf` 的 server 块，
+不动全局配置）。压缩后 1.91MB，同一链路约 7s；`Content-Encoding: gzip` 与 `Vary` 均已确认。
+脚本带备份与 `--revert`。
+
+**还有一个更快的路径（未启用）**：ubuntu1 在 Tailscale 内（`100.64.0.6`）。
+把 `vault.adja.com.cn` 解析到该 IP 时，首屏 1.96MB **507ms**，比公网快约 14 倍。
+需要客户端改 hosts 或做 `--resolve`，所以没有默认打开。
+
+> `stream.d/sni.conf` 的 `default` 分支指向 headscale（`:8444`），
+> 所以**不能直接用 IP 访问** —— 必须带 SNI `vault.adja.com.cn`，
+> 否则拿到的是 19 字节的拒绝响应。
+
+**新证书目前签不出来**：服务器上没有 certbot/acme.sh，80 端口从公网不可达
+（HTTP-01 不通），DNS 也没有 API 凭据（DNS-01 不通）。现有证书是手工安装的，
+2027-03-06 到期 —— 续期时要一并规划这条路径。
