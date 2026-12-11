@@ -242,7 +242,36 @@ async fn serve(config_path: &Path, bind: Option<String>, port: Option<u16>) -> R
     cfg.validate()?;
     transport::ensure_supported(cfg.runtime)?;
     let backend: BackendHandle = build_backend(&cfg)?;
-    server::serve(cfg, backend).await
+    // 状态机与通知器在构造期就绪：任何一侧失败都必须拒绝启动，而不是运行时
+    // 才发现"没有库"。
+    let store = Arc::new(store::StoreService::new(store::Store::open(&cfg.token_db)?));
+    let notifier = build_notifier(&cfg)?;
+    server::serve(cfg, backend, store, notifier).await
+}
+
+/// 通知渠道：没配 ntfy 时用记录型实现，避免 `Option` 到处判空。
+fn build_notifier(cfg: &config::Config) -> Result<notify::NotifierHandle> {
+    if cfg.ntfy_base.is_empty() {
+        return Ok(Arc::new(notify::RecordingNotifier::new()));
+    }
+    let token = read_secret_env(&cfg.ntfy_token_env)?;
+    let notifier = notify::NtfyNotifier::new(&cfg.ntfy_base, &cfg.ntfy_topic, token)?;
+    Ok(Arc::new(notifier))
+}
+
+/// 从环境变量读凭据。变量名在配置里，值不落盘。
+fn read_secret_env(name: &str) -> Result<Option<domain::SecretValue>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(Some(domain::SecretValue::new(value))),
+        Ok(_) => anyhow::bail!("环境变量 {name} 为空"),
+        Err(std::env::VarError::NotPresent) => {
+            anyhow::bail!("环境变量 {name} 未设置（配置里引用了它）")
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]

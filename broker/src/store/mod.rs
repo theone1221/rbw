@@ -14,4 +14,6 @@ pub mod service;
 #[allow(unused_imports)]
 pub use db::Store;
 #[allow(unused_imports)]
-pub use service::{IssueRequest, StoreService, Voucher};
+pub use model::{Admission, RequestRow, RequestState, TokenRow};
+#[allow(unused_imports)]
+pub use service::{Approval, IssueRequest, IssueSpec, StoreService, Voucher};

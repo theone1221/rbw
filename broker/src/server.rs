@@ -1,13 +1,18 @@
 #![allow(dead_code)]
 //! HTTP 服务。
 //!
-//! - TCP 路由永久只有 `/health`；
-//! - 启用 `runtime = unix-socket` 后才会在同一 socket 上暴露业务路由。
+//! - TCP 路由只挂 `/health`、`/whoami`；
+//! - 业务路由（`/issue`、`/request`、`/approve`、`/deny`、`/secret/<name>`）
+//!   只在 Unix socket 上挂载，见 [`routes`]。
+
+mod routes;
 
 use crate::backend::BackendHandle;
 use crate::baseline;
 use crate::config::{Config, RuntimeMode};
 use crate::error::ErrorCode;
+use crate::notify::Notifier;
+use crate::store::StoreService;
 use crate::version;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json, Router};
 use serde_json::json;
@@ -17,13 +22,54 @@ use std::sync::Arc;
 pub struct AppState {
     pub config: Arc<Config>,
     pub backend: BackendHandle,
+    /// token/request 状态机。构造期打开 DB，失败即拒绝启动。
+    pub store: Arc<StoreService>,
+    /// 审批通知渠道。未配置时用 `RecordingNotifier`，不会静默跳过。
+    pub notifier: Arc<dyn Notifier>,
+    audit_log: Arc<std::path::PathBuf>,
 }
 
+impl AppState {
+    pub fn new(
+        config: Arc<Config>,
+        backend: BackendHandle,
+        store: Arc<StoreService>,
+        notifier: Arc<dyn Notifier>,
+    ) -> Self {
+        let audit_log = Arc::new(config.audit_log.clone());
+        Self {
+            config,
+            backend,
+            store,
+            notifier,
+            audit_log,
+        }
+    }
+
+    /// 审计写入器。每次新建一个句柄即可：`AuditSink` 只持有路径与锁，
+    /// 追加写由文件系统保证顺序。
+    pub fn audit(&self) -> crate::audit::AuditSink {
+        crate::audit::AuditSink::new((*self.audit_log).clone())
+    }
+}
+
+/// 只挂 `/health` 与 `/whoami` 的 router。TCP 永远用这个。
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", axum::routing::get(health))
         .route("/whoami", axum::routing::get(whoami))
         .with_state(Arc::new(state))
+}
+
+/// 业务 router：只在 Unix socket 上挂载。
+///
+/// 与 [`router`] 分开是安全约束，不是整理：只要业务路由被挂到 TCP，
+/// 连接就没有 principal，"token.principal == 连接 principal" 这条不变量会退化成
+/// "TCP 上不校验"。两条 router 各自独立，谁也不会顺带获得另一条的路由。
+pub fn socket_router(state: AppState) -> Router {
+    // 合并而不是替换：`/health` 在两条传输上必须等价，否则运维排查会看到
+    // "socket 上健康检查 404"这种假故障。
+    router(state.clone()).merge(routes::router(state))
 }
 
 /// 调试用：回显连接 principal。TCP 上没有身份，返回 `null`。
@@ -85,13 +131,15 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
-pub async fn serve(config: Config, backend: BackendHandle) -> anyhow::Result<()> {
+pub async fn serve(
+    config: Config,
+    backend: BackendHandle,
+    store: Arc<StoreService>,
+    notifier: Arc<dyn Notifier>,
+) -> anyhow::Result<()> {
     crate::transport::ensure_supported(config.runtime)?;
     let runtime = config.runtime;
-    let state = Arc::new(AppState {
-        config: Arc::new(config),
-        backend,
-    });
+    let state = Arc::new(AppState::new(Arc::new(config), backend, store, notifier));
     let tcp = tcp_listener(&state.config).await?;
     match runtime {
         RuntimeMode::Tcp => serve_tcp(tcp, state).await,
@@ -148,7 +196,7 @@ mod unix {
 
         let tcp_task = axum::serve(tcp, super::router((*state).clone()))
             .with_graceful_shutdown(shutdown_signal());
-        let socket_router = super::router((*state).clone())
+        let socket_router = super::socket_router((*state).clone())
             .layer(axum::middleware::from_fn(super::attach_peer_principal));
         let socket_task = axum::serve(
             uds::PeerUdsListener::new(listener),
@@ -162,6 +210,59 @@ mod unix {
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use super::*;
+    use crate::backend::fake::FakeBackend;
+    use crate::config::SecretSpec;
+    use crate::notify::RecordingNotifier;
+
+    /// 测试用的最小 `AppState`：内存库 + 假后端 + 记录型通知器。
+    ///
+    /// # Panics
+    ///
+    /// 内存库无法打开时 panic；只在测试里使用，构造失败属于环境问题。
+    pub fn state() -> AppState {
+        state_with_admin("")
+    }
+
+    /// 同上，`admin_principal` 可定制。
+    ///
+    /// # Panics
+    ///
+    /// 同 [`state`]。
+    pub fn state_with_admin(admin: &str) -> AppState {
+        let mut config = Config {
+            admin_principal: admin.to_owned(),
+            ..Default::default()
+        };
+        config.secrets.insert(
+            "demo".to_owned(),
+            SecretSpec {
+                tier: "low".to_owned(),
+                name: Some("vault:demo".to_owned()),
+                ..Default::default()
+            },
+        );
+        config.secrets.insert(
+            "hq".to_owned(),
+            SecretSpec {
+                tier: "high".to_owned(),
+                name: Some("vault:hq".to_owned()),
+                ..Default::default()
+            },
+        );
+        AppState::new(
+            Arc::new(config),
+            Arc::new(FakeBackend::unlocked_with("fake-value")),
+            Arc::new(StoreService::new(
+                crate::store::Store::open_in_memory().expect("内存库"),
+            )),
+            Arc::new(RecordingNotifier::new()),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::fake::FakeBackend;
@@ -171,10 +272,8 @@ mod tests {
     use tower::ServiceExt;
 
     async fn get(path: &str, backend: BackendHandle) -> (StatusCode, serde_json::Value) {
-        let app = router(AppState {
-            config: Arc::new(Config::default()),
-            backend,
-        });
+        let base = test_support::state();
+        let app = router(AppState { backend, ..base });
         let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
@@ -224,8 +323,8 @@ mod tests {
     #[tokio::test]
     async fn whoami_reports_the_injected_principal() {
         let app = router(AppState {
-            config: Arc::new(Config::default()),
             backend: Arc::new(FakeBackend::unlocked_with("v")),
+            ..test_support::state()
         });
         let principal = crate::domain::Principal::parse("uid:1001").unwrap();
         let request = Request::builder()

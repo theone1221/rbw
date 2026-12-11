@@ -10,6 +10,9 @@ pub mod ntfy;
 #[allow(unused_imports)]
 pub use ntfy::NtfyNotifier;
 
+/// 共享句柄：`serve` 与 `AppState` 只拿 `Arc<dyn Notifier>`。
+pub type NotifierHandle = std::sync::Arc<dyn Notifier>;
+
 use async_trait::async_trait;
 use std::sync::Mutex;
 

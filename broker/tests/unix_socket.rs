@@ -194,8 +194,9 @@ fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
     assert_eq!(status, 200, "UDS /health 应 200，body={body}");
     assert_healthy(&body, "unix-socket");
 
-    let (status, _) = uds_get(&socket, "/secret/demo").expect("UDS /secret");
-    assert_eq!(status, 404, "业务路由未实现前应为 404");
+    // 业务路由已实现：没有 Bearer 时必须是 401，而不是 404（404 会让人以为路由没挂）。
+    let (secret_status, _) = uds_get(&socket, "/secret/demo").expect("UDS /secret");
+    assert_eq!(secret_status, 401, "无凭证时 /secret 应 401");
 
     let (status, body) = uds_get(&socket, "/whoami").expect("UDS /whoami");
     assert_eq!(status, 200, "UDS /whoami 应 200，body={body}");
@@ -219,6 +220,14 @@ fn stale_socket_is_replaced_and_health_answers_on_both_transports() {
     assert_eq!(status, 200);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
     assert!(value["principal"].is_null(), "TCP 不应带 principal: {body}");
+
+    // 业务路由只挂 socket：TCP 上必须 404，否则没有 principal 也会被路由到。
+    for route in ["/issue", "/request", "/approve", "/deny", "/secret/demo"] {
+        let (status, _) = tcp_get(port, route).expect("TCP business route");
+        assert_eq!(status, 404, "TCP 不应暴露 {route}");
+    }
+    let (status, _) = uds_get(&socket, "/secret/demo").expect("UDS /secret");
+    assert_eq!(status, 401, "没有 Bearer 时 /secret 应为 401");
 
     drop(running);
 }

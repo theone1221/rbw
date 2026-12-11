@@ -64,6 +64,18 @@ pub struct Config {
     pub backend: String,
     pub backend_bin: String,
     pub backend_timeout_ms: u64,
+    /// `backend = "http"` 时 sidecar 的根地址，如 `http://127.0.0.1:8877`。
+    pub backend_url: String,
+    /// 存放 sidecar 共享 token 的**环境变量名**，不是 token 本身。
+    pub backend_token_env: String,
+    /// ntfy 实例根地址，如 `https://ntfy.sh`；空表示不启用通知。
+    pub ntfy_base: String,
+    /// ntfy 主题；只允许 `[A-Za-z0-9_-]`。
+    pub ntfy_topic: String,
+    /// 存放 ntfy token 的环境变量名，可空（公开主题不需要）。
+    pub ntfy_token_env: String,
+    /// 管理端 principal，如 `uid:0`；空表示不做管理端校验（M3 之前）。
+    pub admin_principal: String,
     pub secrets: BTreeMap<String, SecretSpec>,
     /// 供示例配置写注释；未知字段仍然会被拒绝。
     pub comment: Option<String>,
@@ -83,6 +95,12 @@ impl Default for Config {
             backend: "fake".to_owned(),
             backend_bin: "rbw".to_owned(),
             backend_timeout_ms: 5_000,
+            backend_url: String::new(),
+            backend_token_env: String::new(),
+            ntfy_base: String::new(),
+            ntfy_topic: String::new(),
+            ntfy_token_env: String::new(),
+            admin_principal: String::new(),
             secrets: BTreeMap::new(),
             comment: None,
         }
@@ -112,14 +130,92 @@ impl Config {
         if self.audit_log.as_os_str().is_empty() {
             bail!("audit_log 不能为空");
         }
-        if !matches!(self.backend.as_str(), "fake" | "cli") {
-            bail!("backend 只支持 fake / cli，得到 {}", self.backend);
+        if !matches!(self.backend.as_str(), "fake" | "cli" | "http") {
+            bail!("backend 只支持 fake / cli / http，得到 {}", self.backend);
         }
         if self.backend_timeout_ms == 0 {
             bail!("backend_timeout_ms 不能为 0");
         }
+        self.validate_backend()?;
+        self.validate_notify()?;
+        self.validate_admin()?;
         self.validate_socket()?;
         self.validate_secrets()?;
+        Ok(())
+    }
+
+    /// `http` 后端需要 sidecar 地址与环境变量名；其它后端不允许顺手写上，
+    /// 否则配置里躺着"看起来生效"的字段最容易被误读。
+    fn validate_backend(&self) -> Result<()> {
+        if self.backend == "http" {
+            return self.validate_http_backend();
+        }
+        if !self.backend_url.is_empty() {
+            bail!("backend={} 时不要设置 backend_url", self.backend);
+        }
+        if !self.backend_token_env.is_empty() {
+            bail!("backend={} 时不要设置 backend_token_env", self.backend);
+        }
+        Ok(())
+    }
+
+    fn validate_http_backend(&self) -> Result<()> {
+        if self.backend_url.is_empty() {
+            bail!("backend=http 必须设置 backend_url");
+        }
+        let parsed = parse_http_url(&self.backend_url)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("backend_url 只支持 http/https：{}", self.backend_url);
+        }
+        if parsed.host_str().is_none() {
+            bail!("backend_url 缺少主机：{}", self.backend_url);
+        }
+        if self.backend_token_env.is_empty() {
+            bail!("backend=http 必须设置 backend_token_env（存放共享 token 的环境变量名）");
+        }
+        Ok(())
+    }
+
+    /// 通知要么整组配置，要么整组为空。
+    fn validate_notify(&self) -> Result<()> {
+        if self.ntfy_base.is_empty() && self.ntfy_topic.is_empty() {
+            if !self.ntfy_token_env.is_empty() {
+                bail!("未启用通知时不要设置 ntfy_token_env");
+            }
+            return Ok(());
+        }
+        if self.ntfy_base.is_empty() {
+            bail!("启用 ntfy 时 ntfy_base 不能为空");
+        }
+        if self.ntfy_topic.is_empty() {
+            bail!("启用 ntfy 时 ntfy_topic 不能为空");
+        }
+        let parsed = parse_http_url(&self.ntfy_base)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("ntfy_base 只支持 http/https：{}", self.ntfy_base);
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("ntfy_base 不得内嵌凭据，请用 ntfy_token_env");
+        }
+        if !self
+            .ntfy_topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!(
+                "ntfy_topic 只允许字母、数字、`-` 与 `_`：{}",
+                self.ntfy_topic
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_admin(&self) -> Result<()> {
+        if self.admin_principal.is_empty() {
+            return Ok(());
+        }
+        crate::domain::Principal::parse(&self.admin_principal)
+            .with_context(|| format!("admin_principal 非法: {}", self.admin_principal))?;
         Ok(())
     }
 
@@ -194,6 +290,12 @@ impl Config {
 
 /// `sockaddr_un.sun_path` 的常见上限（Linux 108，含结尾 NUL）。
 pub const SOCKET_PATH_MAX: usize = 107;
+
+/// 解析 http(s) 地址。`reqwest::Url` 只在 `reqwest` 可用时才依赖得到，
+/// 这里用它的 `Url` 类型保持与后端/通知模块一致。
+fn parse_http_url(value: &str) -> Result<reqwest::Url> {
+    reqwest::Url::parse(value).with_context(|| format!("不是合法 URL：{value}"))
+}
 
 #[cfg(test)]
 mod tests {
