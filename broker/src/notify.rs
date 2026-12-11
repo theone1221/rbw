@@ -1,12 +1,14 @@
 #![allow(dead_code)]
 //! 审批通知。通知只带"有请求待处理"这层信息，**永远不含 secret 值**。
 //!
-//! 分两步落地：
-//! 1. 本模块先定 trait 与 [`RecordingNotifier`]，让请求流程可以在没有网络的情况下测；
-//! 2. `NtfyNotifier` 复用 `backend::http` 的客户端，等 `HttpBackend` 落地后再接。
-//!
-//! 之所以不先写 `NtfyNotifier`：它需要真实的 HTTP 客户端与产物格式，而这两项由
-//! 并行的 `HttpBackend` 分支决定，先写会迫使两条分支互相等待。
+//! - [`Notifier`]：一个 `send` 就够用，实现方负责自己的重试与超时；
+//! - [`RecordingNotifier`]：记录型实现，让审批流程可以脱网测试；
+//! - [`ntfy::NtfyNotifier`]：真实渠道。
+
+pub mod ntfy;
+
+#[allow(unused_imports)]
+pub use ntfy::NtfyNotifier;
 
 use async_trait::async_trait;
 use std::sync::Mutex;
