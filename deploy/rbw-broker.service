@@ -1,0 +1,38 @@
+[Unit]
+Description=rbw-broker — secrets broker with tiered approval and audit
+Documentation=file:///opt/rbw-broker/README.md
+After=network.target rbw-agent.service
+Wants=rbw-agent.service
+
+[Service]
+Type=simple
+User=broker
+Group=broker
+# 认证与审计都在进程内做，不需要任何额外 capability。
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# 进程自己创建的 DB / 审计文件默认就窄：DB 0600、audit 0640，由下面逐条授权。
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+# 只放开 broker 自己的目录；其余路径保持只读。
+ReadWritePaths=/opt/rbw-broker
+# socket 目录由 systemd 创建，权限 0755（不可组写），见 docs/架构设计.md §8.3
+RuntimeDirectory=rbw-broker
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# client 组只用于 socket 的 0660，broker 自身不需要额外组。
+SupplementaryGroups=broker-client
+
+ExecStart=/opt/rbw-broker/rbw-broker --config /opt/rbw-broker/config.json serve
+Restart=on-failure
+RestartSec=2s
+
+# 退出时让 axum 处理完在途请求；超过 10s 才强杀。
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
