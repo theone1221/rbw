@@ -43,7 +43,7 @@ jobs:
       - name: lockfile is in sync
         run: cargo check --workspace --locked
       - name: MSRV builds
-        uses: dtolnay/rust-toolchain@1.82.0
+        uses: dtolnay/rust-toolchain@1.85.0
       - name: check on MSRV
         run: cargo check --workspace --locked
 

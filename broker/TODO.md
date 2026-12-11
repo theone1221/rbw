@@ -108,7 +108,7 @@ S4 130/133 → 并行分支 137/140 → 接缝 + 业务路由 148/151 →
 
 ### B7：存储层（`broker/src/store/`，schema 2）
 
-- 依赖：`rusqlite 0.40.2`（`bundled`，MSRV 1.82 下可用的最后一个版本），部署机无需
+- 依赖：`rusqlite 0.40.2`（`bundled`，MSRV 1.85 下可用的最后一个版本），部署机无需
   `libsqlite3-dev`；WAL + `synchronous=FULL` + `busy_timeout=5s`。
 - `migrations.rs`：`schema_migrations` 版本表，迁移按序追加、整体事务；库存版本高于程序
   支持版本时**拒绝启动**；v1 建 `tokens` / `requests`，v2 追加
@@ -171,7 +171,7 @@ S4 130/133 → 并行分支 137/140 → 接缝 + 业务路由 148/151 →
 |---|---|---|
 | `feat/http-backend` | `backend/http.rs` 客户端 + `tests/backend_contract.rs`（8 例，真 axum 假 sidecar）；新增 `lib.rs` 让集成测试能触达内部模块 | Win 130 + 10 + 8，WSL 133 + 10 + 8 + socket 4 |
 | `feat/notify-ntfy` | `notify/ntfy.rs`：Bearer 走 header、topic 只来自配置且限字符集、body 由 `render` 生成 | Win 147，WSL 150 + socket 4 |
-| `feat/ci-hardening` | `cargo check --locked`、MSRV 1.82 job、socket-it 断言 `/whoami` 双传输 | 工作流用本地脚本校验（YAML + `bash -n`） |
+| `feat/ci-hardening` | `cargo check --locked`、MSRV job（现为 1.85）、socket-it 断言 `/whoami` 双传输 | 工作流用本地脚本校验（YAML + `bash -n`） |
 | `feat/deploy` | systemd unit + `check-layout.sh` + 7 例自测 | `bash -n`、自测 7/7、`systemd-analyze security` 8.4→5.9 |
 
 三个真实缺陷是这轮分支暴露的：

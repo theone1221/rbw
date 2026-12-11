@@ -5,7 +5,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82.0"
+# 1.82 无法解析采用 edition 2024 的依赖清单（clap_lex、chacha20 等），
+# 且 reqwest 的 ICU 依赖已要求 1.85+，MSRV 随之上调到 1.85。
+rust-version = "1.85.0"
 license = "MIT"
 repository = "https://github.com/theone1221/rbw-broker"
 
@@ -27,7 +29,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
-# 0.40 是最后一个仍接受 rust-version 1.82 的版本；bundled 自带 SQLite 源码，
+# 0.40 是最后一个仍接受 rust-version 1.85 的版本；bundled 自带 SQLite 源码，
 # 部署机不需要 libsqlite3-dev。
 rusqlite = { version = "0.40.2", default-features = false, features = [
     "bundled",
