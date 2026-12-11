@@ -136,9 +136,11 @@ pub struct RequestRow {
     pub superseded_by: Option<String>,
 }
 
-/// 申请是否需要去重：状态仍活跃且未过期。
+/// 申请是否还能被复用（去重）：状态仍活跃、未被取代、未过期。
 pub fn can_absorb(row: &RequestRow, now: i64) -> bool {
-    matches!(row.state, RequestState::Pending | RequestState::Approved) && now < row.expires_at
+    matches!(row.state, RequestState::Pending | RequestState::Approved)
+        && row.superseded_by.is_none()
+        && now < row.expires_at
 }
 
 /// pending → approved；被去重过、已过期、非 pending 一律拒绝。
@@ -172,13 +174,6 @@ pub fn deny_state(row: &RequestRow, approver: &Principal) -> Result<()> {
     Ok(())
 }
 
-/// 低于或等于 `now` 的 pending/approved 请求都应被标记为 `expired`。
-pub fn should_expire(row: &RequestRow, now: i64) -> bool {
-    matches!(row.state, RequestState::Pending | RequestState::Approved)
-        && row.superseded_by.is_none()
-        && now >= row.expires_at
-}
-
 /// 从 tier 推导凭据的 `max_uses`：`reuse` 为 0（有效期内容量无限），`single` 为 1。
 pub fn max_uses_for(mode: Mode) -> i64 {
     match mode {
@@ -207,20 +202,6 @@ pub fn validate_token(row: &TokenRow) -> Result<()> {
         bail!("expires_at 必须晚于 created_at");
     }
     Ok(())
-}
-
-impl TokenRow {
-    pub fn describe(&self) -> String {
-        format!(
-            "{} {} tier={} principal={} mode={} expires_at={}",
-            self.id,
-            self.secret,
-            self.tier,
-            self.principal,
-            self.mode().as_str(),
-            self.expires_at
-        )
-    }
 }
 
 /// 把 SQL 层拿到的字符串收口成强类型。
@@ -374,24 +355,18 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_and_expiry_rules() {
+    fn dedupe_only_absorbs_live_requests() {
         assert!(can_absorb(&request(RequestState::Pending, "uid:1"), 10));
         assert!(can_absorb(&request(RequestState::Approved, "uid:1"), 10));
         assert!(!can_absorb(&request(RequestState::Pending, "uid:1"), 300));
         assert!(!can_absorb(&request(RequestState::Consumed, "uid:1"), 10));
-        assert!(should_expire(
-            &request(RequestState::Approved, "uid:1"),
-            300
-        ));
-        assert!(!should_expire(
-            &request(RequestState::Denied, "uid:1"),
-            9_999
-        ));
+        assert!(!can_absorb(&request(RequestState::Denied, "uid:1"), 10));
+        // 被取代的请求不再参与去重。
         let superseded = RequestRow {
             superseded_by: Some("r2".to_owned()),
             ..request(RequestState::Pending, "uid:1")
         };
-        assert!(!should_expire(&superseded, 9_999));
+        assert!(!can_absorb(&superseded, 10));
     }
 
     #[test]
