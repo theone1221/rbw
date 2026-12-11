@@ -31,14 +31,15 @@
 
 Lint/测试（2026-12-11，并行分支合并后）：
 
-| 环境 | 单测 | 集成（`backend_contract` / `unix_socket`） | clippy debug | clippy release |
+| 环境 | 单测 | 集成（`backend_contract` / `notify_e2e` / `unix_socket`） | clippy debug | clippy release |
 |---|---|---|---|---|
-| Windows | 137 | 8 / 跳过 | ✅ | ✅ |
-| WSL2 Ubuntu 24.04 | 140 | 8 / 4 | ✅ | ✅ |
+| Windows | 151 | 8 / 跳过 / 跳过 | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 156 | 8 / 2 / 4 | ✅ | ✅ |
 | CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
 
 演进：12-09 基线（`6644fb9`）85/88 → 存储层 113/116 → 补用例 124/127 →
-S4 130/133 → 并行分支合并后 137/140（含 8 个 backend 契约用例）。
+S4 130/133 → 并行分支 137/140 → 接缝 + 业务路由 148/151 →
+自检与通知端到端 151/156。
 
 一条命令本地复现 CI：`pwsh scripts\verify.ps1`
 （fmt → clippy debug → clippy release → check release → 全量测试）。
@@ -190,6 +191,35 @@ S4 130/133 → 并行分支合并后 137/140（含 8 个 backend 契约用例）
 `missing_errors_doc` 会对全部既有入口报错。crate 级豁免这两条并注明"逐模块补齐"，
 避免把无关改动塞进本次提交。
 
+### B11：接缝 + 业务路由 + 两个并行分支（2026-12-11）
+
+**接缝（`1f0690e`）**：`AppState` 收进 `store` / `notifier` / 审计路径，`serve`
+改为接收它们；`config` 一次加完全部新字段（`backend_url`、`backend_token_env`、
+`ntfy_base/topic/token_env`、`admin_principal`）；`server/routes/` 按职责拆文件，
+后续分支各占一个。`router()` 保持 TCP-only，`socket_router()` 合并业务路由——
+分成两个函数是安全约束：业务路由一旦挂到 TCP，"principal 必须等于连接 principal"
+会退化成"TCP 上根本没有 principal 可比"。
+
+**两个零重叠分支**：
+
+| 分支 | 内容 | 验证 |
+|---|---|---|
+| `feat/selftest` | `selftest` 子命令：只读核对目录/文件权限，跨平台（Windows 显式 skip 而非假装通过） | Win 151、WSL 156 + socket 4 |
+| `feat/notify-selftest` | `tests/notify_e2e.rs`：真 socket + 真 HTTP + 假 ntfy，断言"每次新建申请只发一条、去重不发、正文无凭据" | Win 148、WSL 151 + 2 + socket 4 |
+
+**端到端测试抓到的两个真缺陷**（都藏在"通知失败不影响主流程"这条路径里，
+所以此前一直没被发现）：
+
+1. **`Title` 头带中文** → 请求在构造阶段就失败（`failed to parse header value`），
+   被 `log::warn` 吞掉。标题改为 ASCII，并加 `TITLE.is_ascii()` 用例钉死。
+2. **`reqwest::Client::new()` 会读 `http_proxy`** → 构建机上普遍有代理，通知
+   （含请求人和 secret 名字）会被转发到未声明的主机。改为 `no_proxy()`，与
+   `HttpBackend` 一致；确需代理时由部署方显式 `with_client` 注入。
+
+**过程中修掉的接线缺陷**：业务路由最初替换掉 socket 上的 health router，
+导致 UDS `/health` 变 404——由既有集成测试抓到；`/secret` 的断言也从 404 更新为
+401（路由已存在，"没有凭证"与"没有路由"必须能区分）。
+
 ## 4. 验证
 
 ```bash
@@ -212,10 +242,13 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
   `request` / `approve` 只做规划校验，不落库。
 - **状态机已就绪但未接线**：`store::StoreService` 覆盖签发/申请/审批/换取/撤销/过期，
   尚未被 `serve` 与 CLI 调用；`token_db` 目前只在单测里打开。
-- **principal 已注入、尚未校验**：S4 已让 socket 连接带上 `uid:<n>`（见 B9），
-  但业务路由还是占位，S6「`token.principal == 连接 principal`」随路由一起做。
-- **通知渠道只有实现，没有接线**：`NtfyNotifier`（B10）已可发布，但没有配置项、
-  也没有调用方；审批流程接上路由时才会真正发通知。
+- **业务路由已挂载，S6 校验就位**：`/issue`、`/request`、`/request/<id>`、
+  `/approve`、`/deny`、`/secret/<name>` 只挂 Unix socket；`/secret` 校验
+  `token.principal == 连接 principal`。TCP 上这些路径一律 404（有集成断言）。
+- **`admin_principal` 为空即关闭管理端**：`/issue`、`/approve`、`/deny` 需要
+  `config.admin_principal` 与连接 principal 相同；为空时返回 403 而不是放行。
+- **通知已接线**：`/request` 新建时调用 `Notifier`；未配置 ntfy 时退化为
+  `RecordingNotifier`。通知失败只记 warn，申请仍然落库。
 - **HttpBackend 只做了客户端与契约**：`backend = "http"` 还不在 `Config::validate`
   的白名单里，M3.5 接线时才开放。
 - **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，

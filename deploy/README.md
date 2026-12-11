@@ -1,7 +1,8 @@
 # 部署（0.1.0 · M3 进行中）
 
 > 状态：产物就绪，**尚未部署**。业务路由（`/issue`、`/request`、`/secret/<name>`）
-> 还没挂上，现在部署只能跑 `/health` 与 `/whoami`，见 `broker/TODO.md` §6。
+> 只在 Unix socket 上挂载，经 `unix_socket` / `notify_e2e` 集成测试验证；见
+> `broker/TODO.md` §5/§6。
 
 ## 目录与权限约定
 
@@ -34,8 +35,9 @@ sudo systemctl daemon-reload
 ## 校验与启动
 
 ```bash
-# 先在 hub 上核对目录，不通过就不要启动
+# 两条都能查：脚本版需要 POSIX shell，二进制版跨平台
 sudo ./deploy/check-layout.sh --root /opt/rbw-broker
+sudo /opt/rbw-broker/rbw-broker --config /opt/rbw-broker/config.json selftest
 # 启用 unix socket 时一并核对 socket 与目录
 sudo ./deploy/check-layout.sh --root /opt/rbw-broker --socket /run/rbw-broker/broker.sock
 
