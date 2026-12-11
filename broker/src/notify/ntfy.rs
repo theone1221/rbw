@@ -34,7 +34,11 @@ pub struct PublishBody {
 }
 
 /// 发布时附带的固定元数据。集中在这里，测试才能断言"发出去的是什么"。
-pub const TITLE: &str = "rbw-broker: 待审批请求";
+///
+/// `title` 同时进 JSON body 与 `Title` 头。**头部必须是 ASCII**：HTTP 头不能直接
+/// 携带 UTF-8，中文标题会让请求在 `failed to parse header value` 处失败，而通知
+/// 又恰好是"失败也不该影响主流程"的路径，于是很容易被悄悄吞掉。
+pub const TITLE: &str = "rbw-broker: pending approval";
 pub const PRIORITY: u8 = 4;
 pub const TAGS: [&str; 2] = ["bell", "lock"];
 
@@ -42,6 +46,7 @@ pub fn body_for(topic: &str, notification: &Notification) -> PublishBody {
     PublishBody {
         topic: topic.to_owned(),
         message: notification.render(),
+        // body 里可以用中文标题，但为了与头部一致、减少两处漂移，这里共用同一个值。
         title: TITLE.to_owned(),
         priority: PRIORITY,
         tags: TAGS.iter().map(|tag| (*tag).to_owned()).collect(),
@@ -73,7 +78,7 @@ impl NtfyNotifier {
         topic: impl Into<String>,
         token: Option<SecretValue>,
     ) -> Result<Self> {
-        Self::with_client(reqwest::Client::new(), base, topic, token)
+        Self::with_client(default_client()?, base, topic, token)
     }
 
     /// 允许注入客户端（测试用 mock / 复用 `HttpBackend` 的连接池）。
@@ -104,6 +109,19 @@ impl NtfyNotifier {
     }
 }
 
+/// 通知专用的 HTTP 客户端：**忽略进程环境里的代理**。
+///
+/// 这是踩出来的：CI 与构建机上常有 `http_proxy`，而 `reqwest::Client::new()`
+/// 会读它。通知正文带着请求人与 secret 名字，被环境代理转发出去等于把审批上下文
+/// 送去一个未声明的地方。自建 ntfy 若确实需要代理，应由部署方显式通过
+/// `with_client` 注入客户端，这个决定不该由环境变量默默做出。
+fn default_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("构建通知 HTTP 客户端失败")
+}
 fn validate_base(value: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(value).context("ntfy base 不是合法 URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {

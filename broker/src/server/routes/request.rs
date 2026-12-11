@@ -85,7 +85,7 @@ pub async fn handle(
             reason: row.reason.clone(),
         };
         if let Err(error) = state.notifier.send(&notification).await {
-            log::warn!("审批通知发送失败（申请已落库）: {error}");
+            log::warn!("审批通知发送失败（申请已落库）: {error:#}");
         }
         if let Err(error) = state.audit().emit(
             "request",
