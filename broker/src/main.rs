@@ -10,8 +10,8 @@
 extern crate libc;
 
 pub use rbw_broker::{
-    audit, backend, baseline, commands, config, domain, error, notify, peer, server, store, token,
-    transport, version,
+    audit, backend, baseline, commands, config, domain, error, notify, peer, selftest, server,
+    store, token, transport, version,
 };
 
 use anyhow::{Context, Result};
@@ -79,6 +79,8 @@ enum Command {
         #[arg(long)]
         mode: Option<String>,
     },
+    /// 只读自检：配置合法性 + 部署目录权限，不启动服务。
+    Selftest,
     /// 启动 HTTP 服务（当前只有 `/health`；Unix socket 与 TCP 共用同一组路由）。
     Serve,
 }
@@ -125,6 +127,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Selftest => selftest(&cli.config),
         Command::Serve => serve(&cli.config, cli.bind, cli.port).await,
     }
 }
@@ -202,6 +205,17 @@ fn check_audit(config_path: &Path) -> Result<()> {
     anyhow::bail!("审计自检失败：{} 处", problems.len())
 }
 
+/// `selftest`：只读自检。目录不符时返回非零退出码，方便部署脚本串联。
+fn selftest(config_path: &Path) -> Result<()> {
+    let cfg = load_config(config_path)?;
+    println!("config: ok ({})", config_path.display());
+    let report = selftest::run(&cfg);
+    println!("{}", report.render());
+    if report.has_failures() {
+        anyhow::bail!("部署自检未通过");
+    }
+    Ok(())
+}
 async fn probe(config_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
     let backend = build_backend(&cfg)?;
