@@ -21,6 +21,7 @@ pub mod domain;
 pub mod error;
 pub mod notify;
 pub mod peer;
+pub mod selftest;
 pub mod server;
 pub mod store;
 pub mod token;
