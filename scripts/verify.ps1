@@ -26,6 +26,8 @@ try {
 
     Invoke-Step 'cargo fmt --check' { cargo fmt --all -- --check }
     Invoke-Step 'clippy (debug)' { cargo clippy --workspace --all-targets -- -D warnings }
+    # 锁文件必须与清单一致：二进制项目里锁文件漂移会解析出不同的依赖树。
+    Invoke-Step 'check (locked)' { cargo check --workspace --locked }
 
     if (-not $SkipRelease) {
         # release 关闭 debug_assertions：能抓到只靠 debug 才存在的代码
@@ -36,7 +38,14 @@ try {
     }
 
     if (-not $SkipTests) {
+        # 集成测试单独列出来：--test 过滤让失败时能一眼看出是哪一类契约破了。
+        # cfg(unix) 的用例（unix_socket / notify_e2e / cli_get）在 Windows 上会自动跳过。
         Invoke-Step 'test (workspace)' { cargo test --workspace -- --test-threads=1 }
+        foreach ($suite in @('backend_contract', 'unix_socket', 'notify_e2e', 'cli_get')) {
+            Invoke-Step "test ($suite)" {
+                cargo test -p rbw-broker --test $suite -- --test-threads=1
+            }
+        }
     }
 
     Write-Host 'OK: 全部检查通过' -ForegroundColor Green
