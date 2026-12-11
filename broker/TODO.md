@@ -25,20 +25,20 @@
 - 新线版本从 `0.1.0` 起步，不再与 rbw 版本对齐。
 - 不提供 rbw 兼容性声明；`doctor` 不再执行 `rbw --version`。
 - 参考版本以常量形式写在 `broker/src/baseline.rs`，`--version` / `doctor` / `/health` 都会输出。
-- SQLite schema：新线尚未落库，M3 起按 `2` 设计（`docs/架构设计.md` §6.4）。
+- SQLite schema：`2` 已落地（`broker/src/store/`），迁移只追加、拒绝降级运行。
 
 ## 3. 已完成（0.1.0 基线）
 
-Lint/测试（2026-12-10，状态机落地后）：
+Lint/测试（2026-12-11，并行分支合并后）：
 
-| 环境 | 单测 | `unix_socket` 集成 | clippy debug | clippy release |
+| 环境 | 单测 | 集成（`backend_contract` / `unix_socket`） | clippy debug | clippy release |
 |---|---|---|---|---|
-| Windows | 130 | 跳过（`cfg(unix)`） | ✅ | ✅ |
-| WSL2 Ubuntu 24.04 | 133 | ✅ 4/4 | ✅ | ✅ |
+| Windows | 137 | 8 / 跳过 | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 140 | 8 / 4 | ✅ | ✅ |
 | CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
 
-演进：12-09 基线（HEAD `6644fb9`）Windows 85 / WSL 88 → 12-10 存储层 Windows 113 /
-WSL 116 → 补用例 Windows 124 / WSL 127 → S4 连接身份 Windows 130 / WSL 133。
+演进：12-09 基线（`6644fb9`）85/88 → 存储层 113/116 → 补用例 124/127 →
+S4 130/133 → 并行分支合并后 137/140（含 8 个 backend 契约用例）。
 
 一条命令本地复现 CI：`pwsh scripts\verify.ps1`
 （fmt → clippy debug → clippy release → check release → 全量测试）。
@@ -146,7 +146,6 @@ WSL 116 → 补用例 Windows 124 / WSL 127 → S4 连接身份 Windows 130 / WS
   不同 label 隔离。
 
 ### B9：S4 连接身份（`broker/src/peer.rs` + `transport::unix::PeerUdsListener`）
-
 - `PeerUdsListener` 包装 `tokio::net::UnixListener`，在 **accept 时刻**取
   `SO_PEERCRED` 快照，作为 `Listener::Addr` 返回；`Connected<IncomingStream>`
   直接把它当"地址"解出来。语义因此固定在连接建立时，keep-alive 多请求共享同一
@@ -164,6 +163,32 @@ WSL 116 → 补用例 Windows 124 / WSL 127 → S4 连接身份 Windows 130 / WS
 - 修掉测试自身的并发缺陷：`tests/unix_socket.rs` 四个用例原先共用 `PORT = 18893`，
   `cargo test` 并发执行时会连上别人的 broker（表现为 socket 权限读到 `0755`）。
   现在每个用例 `free_port()` 取独立端口，并通过 `--port` 覆盖。WSL 连跑 3 次稳定。
+
+### B10：并行分支（四个 worktree，各自可独立验证）
+
+| 分支 | 内容 | 验证 |
+|---|---|---|
+| `feat/http-backend` | `backend/http.rs` 客户端 + `tests/backend_contract.rs`（8 例，真 axum 假 sidecar）；新增 `lib.rs` 让集成测试能触达内部模块 | Win 130 + 10 + 8，WSL 133 + 10 + 8 + socket 4 |
+| `feat/notify-ntfy` | `notify/ntfy.rs`：Bearer 走 header、topic 只来自配置且限字符集、body 由 `render` 生成 | Win 147，WSL 150 + socket 4 |
+| `feat/ci-hardening` | `cargo check --locked`、MSRV 1.82 job、socket-it 断言 `/whoami` 双传输 | 工作流用本地脚本校验（YAML + `bash -n`） |
+| `feat/deploy` | systemd unit + `check-layout.sh` + 7 例自测 | `bash -n`、自测 7/7、`systemd-analyze security` 8.4→5.9 |
+
+三个真实缺陷是这轮分支暴露的：
+
+1. `HttpBackend` 把状态码翻译成文字后交给 `anyhow::bail!`，`Error::from(anyhow)`
+   按文本再分类，404/401 全变成 `upstream`——HTTP 层会给每个 sidecar 错误回错状态。
+   改为 `Error::new(code, …)` 携带 `ErrorCode`，测试用 `downcast_ref` 断言。
+2. `model::can_absorb` 不检查 `superseded_by`，与文档不符；被取代但未过期的请求
+   仍会吸收新请求。补判定并直接断言。
+3. `deploy/check-layout.sh` 把 `stat` 的八进制输出当十进制比较，正确的 `0755`
+   目录被判为可组写。
+
+冗余清理：`model::should_expire`（生产代码零调用，SQL 里已等价实现）、
+`TokenRow::describe`（零调用）。
+
+口径说明：`lib.rs` 让整棵模块树成为公共 API，pedantic 的 `must_use_candidate` /
+`missing_errors_doc` 会对全部既有入口报错。crate 级豁免这两条并注明"逐模块补齐"，
+避免把无关改动塞进本次提交。
 
 ## 4. 验证
 
@@ -189,7 +214,10 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
   尚未被 `serve` 与 CLI 调用；`token_db` 目前只在单测里打开。
 - **principal 已注入、尚未校验**：S4 已让 socket 连接带上 `uid:<n>`（见 B9），
   但业务路由还是占位，S6「`token.principal == 连接 principal`」随路由一起做。
-- **没有通知**：SMTP 未移植，后续优先 ntfy。
+- **通知渠道只有实现，没有接线**：`NtfyNotifier`（B10）已可发布，但没有配置项、
+  也没有调用方；审批流程接上路由时才会真正发通知。
+- **HttpBackend 只做了客户端与契约**：`backend = "http"` 还不在 `Config::validate`
+  的白名单里，M3.5 接线时才开放。
 - **socket 业务路由未挂载**：`runtime=unix-socket` 目前与 TCP 共用同一个 router，
   因此 UDS 上只有 `/health`（200）。业务路由（`/issue`、`/request`、`/secret/<name>`）
   仍待 M3 落地。
@@ -221,16 +249,18 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
    - `issue` 只允许 `broker-admin`。
 
 3. **M3.5（可选）：HttpBackend + contract 测试**
-   - sidecar 只绑 `127.0.0.1` + 共享 token；
-   - Fake/Cli/Http 共用一组 contract 断言。
+   - ✅ 客户端与契约测试已完成（B10：`backend/http.rs`、`tests/backend_contract.rs`）；
+   - 待办：`Config::validate` 放开 `backend = "http"`，补 `backend_url` / 共享 token 配置；
+   - sidecar 只绑 `127.0.0.1` + 共享 token（客户端已按 Bearer 实现）。
 
 4. **M4：ApiBackend（前提未决）**
    - 先抽 `rbw-crypto` / `rbw-client`，不复制实现；
    - 修订不变量 I1 → I1′（密钥权威改由 broker 短暂持有）。
 
 5. **通知渠道**
-   - 优先 `NtfyNotifier`；备选 `Gotify` / `Webhook`；
-   - 通知仍不包含 secret 值。
+   - ✅ `NtfyNotifier` 已实现（B10，`notify/ntfy.rs`）；
+   - 待办：给 `Config` 加 `ntfy_base` / `ntfy_topic` / `ntfy_token`，在 `/request` 落地时调用；
+   - 备选 `Gotify` / `Webhook`；通知仍不包含 secret 值。
 
 6. **部署与发布**
    - `/opt/rbw-broker` + systemd unit，独立 `broker` 用户；
