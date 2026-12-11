@@ -11,8 +11,14 @@ publish = false
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
 env_logger.workspace = true
+# unix socket 客户端用它把响应体读全。
+http-body-util.workspace = true
+# 仅 CLI 的 unix socket 客户端使用：reqwest 不支持 UDS。
+hyper.workspace = true
+hyper-util.workspace = true
 # 仅 cfg(unix) 的 transport 模块使用（chown / getgrnam / getuid）
 libc.workspace = true
 log.workspace = true

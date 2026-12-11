@@ -31,10 +31,10 @@
 
 Lint/测试（2026-12-11，并行分支合并后）：
 
-| 环境 | 单测 | 集成（`backend_contract` / `notify_e2e` / `unix_socket`） | clippy debug | clippy release |
+| 环境 | 单测 | 集成（`backend_contract` / `notify_e2e` / `unix_socket` / `cli_get`） | clippy debug | clippy release |
 |---|---|---|---|---|
-| Windows | 151 | 8 / 跳过 / 跳过 | ✅ | ✅ |
-| WSL2 Ubuntu 24.04 | 156 | 8 / 2 / 4 | ✅ | ✅ |
+| Windows | 161 | 9 / 跳过 / 跳过 | ✅ | ✅ |
+| WSL2 Ubuntu 24.04 | 166 | 9 / 2 / 4 + cli_get 2 | ✅ | ✅ |
 | CI ubuntu / windows / macos | ✅ / ✅ / ✅ | ✅ / 跳过 / 跳过 | ✅（lint job） | ✅（lint job） |
 
 演进：12-09 基线（`6644fb9`）85/88 → 存储层 113/116 → 补用例 124/127 →
@@ -232,6 +232,28 @@ S4 130/133 → 并行分支 137/140 → 接缝 + 业务路由 148/151 →
   无 token → `Error: 环境变量 RBW_SIDECAR_TOKEN 未设置`，进程未进入监听。
 - `config.example.json` 补上全部新字段（默认空值，保持 `backend = "fake"` 可开箱运行）。
 
+### B13：CLI 改走 broker HTTP（2026-12-11）
+
+`probe` / `get` 此前进程内调用 `build_backend`，等于 CLI 自己成了第二个密钥权威，
+绕过审计、状态机与 principal 校验。现在统一走 `client::BrokerClient`。
+
+- **传输**：TCP 用 `reqwest`；UDS 用 `hyper` + `hyper-util` 手写一次
+  `client::conn::http1::handshake`（`reqwest` 不支持 unix socket）。两条路径都
+  `no_proxy()`：broker 在本机，走环境代理只会把请求送出本机。
+- **为什么取密钥只能走 socket**：TCP 上没有连接身份，"凭证 principal == 连接
+  principal" 无从成立。`get` 在 TCP 上直接报错并说明原因，而不是悄悄放行。
+- **凭证来源**：`--token` 优先，其次 `RBW_BROKER_TOKEN`；都不给则本地拒绝。凭证
+  不进配置文件（会被版本库与备份带走）。
+- **响应体**：`SecretResponse` 的 `Debug` 手写为 `<redacted>`，避免值出现在日志或
+  panic 信息里。
+
+新增 `tests/cli_get.rs`（`cfg(unix)`），覆盖：无凭证本地拒绝、非法凭证显示
+`unauthorized`、签发 → 取用 → 掩码输出、single 凭证不可复用、TCP 上拒绝取用。
+
+两处被测试纠正的假设：`wait_for(socket.exists())` 在旧 socket 残留时立刻为真，
+改为轮询**能否连接**；low 档默认 single，同一个 token 不能既 `--reveal` 又再取一次。
+
+
 
 ## 4. 验证
 
@@ -262,6 +284,9 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
   `config.admin_principal` 与连接 principal 相同；为空时返回 403 而不是放行。
 - **通知已接线**：`/request` 新建时调用 `Notifier`；未配置 ntfy 时退化为
   `RecordingNotifier`。通知失败只记 warn，申请仍然落库。
+- **CLI 已改走 broker HTTP**：`probe` / `get` 不再进程内构造后端（`broker/src/client.rs`）。
+  `get` 需要 `runtime=unix-socket` + `--token`（或 `RBW_BROKER_TOKEN`）；TCP 上直接拒绝，
+  因为那里没有连接身份可比。
 - **HttpBackend 已接线**：`backend = "http"` 在 `Config::validate` 白名单内，共享
   token 只从 `backend_token_env` 指定的环境变量读取；缺失或为空时**启动即失败**，
   不会拖到第一次取密钥。
@@ -296,7 +321,8 @@ cargo run -p rbw-broker -- --config broker/config.example.json doctor
 
 3. **M3.5：HttpBackend 接线**
    - ✅ 客户端、契约测试、配置校验与 `build_backend` 接线均已完成（B12）；
-   - 待办：真实 sidecar 联调；`probe` / `get` 目前仍在进程内构造后端，未走 broker 路由；
+   - ✅ CLI 改走 broker HTTP（B13）：`probe` / `get` 用 `client::BrokerClient`；
+   - 待办：真实 sidecar 联调；
    - sidecar 只绑 `127.0.0.1` + 共享 token（客户端按 Bearer 实现，且不读环境代理）。
 
 4. **M4：ApiBackend（前提未决）**

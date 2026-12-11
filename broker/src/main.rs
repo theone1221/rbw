@@ -10,14 +10,14 @@
 extern crate libc;
 
 pub use rbw_broker::{
-    audit, backend, baseline, commands, config, domain, error, notify, peer, selftest, server,
-    store, token, transport, version,
+    audit, backend, baseline, client, commands, config, domain, error, notify, peer, selftest,
+    server, store, token, transport, version,
 };
 
 use anyhow::{Context, Result};
 use backend::BackendHandle;
 use clap::{Parser, Subcommand};
-use domain::{Mode, SecretRef, Tier};
+use domain::Mode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,6 +62,9 @@ enum Command {
         /// 直接打印值；默认只打印掩码。
         #[arg(long)]
         reveal: bool,
+        /// 访问凭证；不给则读 `RBW_BROKER_TOKEN`。都不提供时拒绝执行。
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
     },
     /// 规划一次 high 档申请：校验 tier 与生效 TTL，不落库。
     Request {
@@ -107,7 +110,11 @@ async fn main() -> Result<()> {
         }
         Command::CheckAudit => check_audit(&cli.config),
         Command::Probe => probe(&cli.config).await,
-        Command::Get { secret, reveal } => get(&cli.config, &secret, reveal).await,
+        Command::Get {
+            secret,
+            reveal,
+            token,
+        } => get(&cli.config, &secret, reveal, token).await,
         Command::Request { secret, ttl } => {
             let ctx = load_context(&cli.config)?;
             println!("{}", commands::plan_request(&ctx, &secret, ttl)?);
@@ -233,32 +240,76 @@ fn selftest(config_path: &Path) -> Result<()> {
 }
 async fn probe(config_path: &Path) -> Result<()> {
     let cfg = load_config(config_path)?;
-    let backend = build_backend(&cfg)?;
-    let audit = audit::AuditSink::new(cfg.audit_log.clone());
-    let ctx = commands::CmdContext::from_config(&cfg);
-    println!("{}", commands::probe(&ctx, backend.as_ref(), &audit).await?);
+    let endpoint = client::Endpoint::from_config(&cfg)?;
+    let broker = client::BrokerClient::new(endpoint.clone(), cfg.backend_timeout_ms)?;
+    // 探针不再进程内构造后端：它必须反映 broker 的真实状态。
+    let health = broker.health().await?;
+    let whoami = broker.whoami().await?;
+    println!("endpoint: {}", endpoint.describe());
+    println!(
+        "broker: {} ({})",
+        health
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown"),
+        health
+            .get("broker_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+    );
+    println!(
+        "backend: {}",
+        health
+            .get("backend")
+            .and_then(|b| b.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+    );
+    println!(
+        "backend status: {}",
+        match health.get("backend").and_then(|b| b.get("unlocked")) {
+            Some(serde_json::Value::Bool(true)) => "unlocked",
+            Some(serde_json::Value::Bool(false)) => "locked",
+            _ => "error",
+        }
+    );
+    println!("principal: {}", whoami.as_deref().unwrap_or("(无连接身份)"));
+    println!("business routes: {}", endpoint.supports_business());
     Ok(())
 }
 
-async fn get(config_path: &Path, secret: &str, reveal: bool) -> Result<()> {
+async fn get(config_path: &Path, secret: &str, reveal: bool, token: Option<String>) -> Result<()> {
     let cfg = load_config(config_path)?;
-    if cfg.runtime != config::RuntimeMode::Tcp {
-        anyhow::bail!("runtime={:?} 下的取用路由尚未实现（M3 S3–S6）", cfg.runtime);
+    // 先确认 secret 在配置里，给出比"broker 返回 404"更早、更清楚的错误。
+    if cfg.secret(secret).is_none() {
+        anyhow::bail!("{secret} 不在 secrets 中");
     }
-    let backend = build_backend(&cfg)?;
-    let spec = cfg
-        .secret(secret)
-        .with_context(|| format!("{secret} 不在 secrets 中"))?;
-    let tier: Tier = spec.tier()?;
-    let reference = SecretRef::from_spec(secret, spec);
-    let value = commands::fetch(&cfg, backend.as_ref(), secret, &reference, tier).await?;
+    let broker = client::BrokerClient::from_config(&cfg)?;
+    if !broker.endpoint().supports_business() {
+        anyhow::bail!(
+            "取密钥需要 runtime=unix-socket（当前是 {}）。TCP 上没有连接身份，\
+             broker 无法校验凭证归属，因此不提供取用路由。",
+            broker.endpoint().describe()
+        );
+    }
+
+    // 凭证优先级：命令行参数 > 环境变量。都从环境/参数来，不从配置文件读，
+    // 避免 token 被写进版本库或备份。
+    let token = token
+        .or_else(|| std::env::var(TOKEN_ENV).ok().filter(|v| !v.is_empty()))
+        .ok_or_else(|| anyhow::anyhow!("缺少访问凭证：用 --token 或环境变量 {TOKEN_ENV} 提供"))?;
+
+    let response = broker.get_secret(secret, &token).await?;
     if reveal {
-        println!("{}", value.expose());
+        println!("{}", response.value);
     } else {
-        println!("{secret}: {}", commands::mask(value.expose()));
+        println!("{secret}: {}", commands::mask(&response.value));
     }
     Ok(())
 }
+
+/// 访问凭证的环境变量名。
+pub const TOKEN_ENV: &str = "RBW_BROKER_TOKEN";
 
 async fn serve(config_path: &Path, bind: Option<String>, port: Option<u16>) -> Result<()> {
     let mut cfg = load_config(config_path)?;

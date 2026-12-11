@@ -15,6 +15,7 @@
 pub mod audit;
 pub mod backend;
 pub mod baseline;
+pub mod client;
 pub mod commands;
 pub mod config;
 pub mod domain;
