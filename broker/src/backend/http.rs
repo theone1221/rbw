@@ -13,7 +13,7 @@
 use super::SecretBackend;
 use crate::domain::{SecretRef, SecretValue};
 use crate::error::ErrorCode;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::time::Duration;
 
 /// 共享 HTTP 客户端：`reqwest::Client` 内部带连接池，克隆很便宜。
@@ -139,10 +139,10 @@ impl SecretBackend for HttpBackend {
             .await
             .context("探测 sidecar 解锁状态失败")?;
         if !response.status().is_success() {
-            bail!(
-                "sidecar 未就绪（{}）",
-                classify_status(response.status()).as_str()
-            );
+            return Err(status_error(
+                classify_status(response.status()),
+                "sidecar 未就绪",
+            ));
         }
         // 响应体只可能是 `{"unlocked":true}` 这类小对象，不涉及密钥。
         let body: UnlockedBody = response.json().await.context("解析 sidecar 状态失败")?;
@@ -158,14 +158,25 @@ impl SecretBackend for HttpBackend {
             .context("请求 sidecar 取密钥失败")?;
         if !response.status().is_success() {
             // 不读 body：里面可能有密钥片段。
-            bail!(
-                "sidecar 取密钥失败（{}）",
-                classify_status(response.status()).as_str()
-            );
+            return Err(status_error(
+                classify_status(response.status()),
+                "sidecar 取密钥失败",
+            ));
         }
         let value = response.text().await.context("读取 sidecar 响应失败")?;
         Ok(SecretValue::new(value))
     }
+}
+
+/// 构造带显式 `ErrorCode` 的错误。
+///
+/// **不能**只靠 `Error::from(anyhow)`：那条路径按文本猜分类，而我们刚刚才把
+/// 状态码翻译成文字，信息就丢了（404 会被当成 upstream）。
+fn status_error(code: ErrorCode, what: &str) -> anyhow::Error {
+    anyhow::Error::new(crate::error::Error::new(
+        code,
+        format!("{what}（{}）", code.as_str()),
+    ))
 }
 
 #[cfg(test)]

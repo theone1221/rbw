@@ -4,23 +4,15 @@
 //! 当前入口覆盖 M3 之前已定型的部分：版本/基线、配置校验、策略检查、
 //! 审计自检、`/health` 服务，以及只读探针（`probe` / `inspect` /
 //! `request` / `approve` 的规划校验）。业务命令随 M3 逐步补齐。
-
-mod audit;
-mod backend;
-mod baseline;
-mod commands;
-mod config;
-mod domain;
-mod error;
-mod notify;
-mod peer;
-mod server;
-mod store;
-mod token;
-mod transport;
-mod version;
+//!
+//! 模块树属于 `lib.rs`（见那里的说明）；本文件只做 CLI 解析与调度。
 
 extern crate libc;
+
+pub use rbw_broker::{
+    audit, backend, baseline, commands, config, domain, error, notify, peer, server, store, token,
+    transport, version,
+};
 
 use anyhow::{Context, Result};
 use backend::BackendHandle;
